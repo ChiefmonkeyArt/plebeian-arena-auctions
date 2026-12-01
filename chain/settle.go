@@ -13,11 +13,13 @@ package main
 // committee key would hand the committee a spendable output (spec §4), and a
 // long lock freezes only the bidder's own funds (spec §2.3).
 //
-// The chain does not move escrow: it commits the outcome, and the elected
-// coordinator validator signs the committed template's digest, publishing the
-// committee signature as kind 1451. An executor -- the facilitator, or the
-// recipient's own wallet -- performs the mint swap and carries the result back
-// as kind 1452, which becomes a settle tx here. The mint only accepts the two
+// The chain commits the outcome; the validators then move the escrow
+// themselves (settlement_execute.go, ADR 0009 restored): the first-ranked
+// validator signs the committed template's digest, publishes the committee
+// signature as kind 1451, performs the mint swap and records it as a settle tx
+// here, with the others failing over by rank. Anyone else holding the 1451 --
+// a facilitator, or the recipient's own wallet -- may also execute and carry
+// the result back as kind 1452; it is the same settle tx and lands once. The mint only accepts the two
 // transactions the bidder pre-signed, and the tx is recorded on chain so a
 // diversion would be provable.
 
