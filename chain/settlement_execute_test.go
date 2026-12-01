@@ -1,6 +1,6 @@
 package main
 
-// Validator-run settlement (ADR 0009 restored, Reckless ADR-0070): an outbid
+// Validator-run settlement (ADR 0009 restored, Reckless ADR-0072): an outbid
 // leg is refunded by the validators themselves, while the lot is still open,
 // with no facilitator and no bidder browser.
 

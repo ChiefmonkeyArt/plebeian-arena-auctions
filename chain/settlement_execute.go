@@ -1,6 +1,6 @@
 package main
 
-// Validator-run settlement (ADR 0009 restored; Reckless ADR-0070).
+// Validator-run settlement (ADR 0009 restored; Reckless ADR-0072).
 //
 // The validators move escrows themselves again, the moment a block makes a
 // move due -- above all the REFUND of an outbid leg, so a bidder's sats are

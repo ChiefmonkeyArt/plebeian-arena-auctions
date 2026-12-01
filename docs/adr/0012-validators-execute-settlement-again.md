@@ -2,7 +2,7 @@
 
 Status: proposed (2026-12-01, @ChiefmonkeyArt; review @maxime-tt)
 Restores: ADR 0009 "Validators push every settlement" (accepted 2026-11-12)
-Companion: Reckless ADR-0070 "Validators refund every outbid bid at once"
+Companion: Reckless ADR-0072 "Validators refund every outbid bid at once"
 
 ## Context
 
