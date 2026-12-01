@@ -217,6 +217,13 @@ to request. **Neither changes who can move funds.**
 rather than being rescued by a page. The winner reclaims via the last-resort path (§4b) and
 the parties re-arrange. Money is never at risk, and no escrow is stuck.
 
+**Who runs it (ADR 0012).** Every validator runs the settler loop. Validators are ranked by
+roster pubkey; rank 0 signs and swaps at once and rank k takes over once a move has waited
+k × 5 s, so one validator down costs seconds. A refund is due **the moment a bid is outbid**,
+not at close: in a bidding war a bidder only ever has their current bid locked. If another
+executor swapped first, the settler restores the committed outputs (NUT-09) and records the
+same settle tx.
+
 **Timing.** One FROST round plus one mint swap after the trigger. This must stay comfortably
 inside `settlement_safety` (§2.1).
 
