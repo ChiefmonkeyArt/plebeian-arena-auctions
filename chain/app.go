@@ -137,9 +137,12 @@ type Auction struct {
 	// V4VSplit is the committed value-for-value payout schedule (spec §6). It is
 	// set once, at the create, and is an IMMUTABLE money field (spec §8): no
 	// later event may change it. Each row names a payout recipient and an
-	// integer basis-point share; the seller keeps 10000-sum(allocationBps). The
-	// bidder's pre-signed SETTLE template must carry these exact outputs, so the
-	// money can only reach these recipients (see verifySigAllBidTemplates).
+	// integer basis-point share; the seller keeps 10000-sum(allocationBps). A
+	// `lightning` row names a custodial `destination` instead of a P2PK key and
+	// is never a settle output -- its share also falls to the seller remainder.
+	// The bidder's pre-signed SETTLE template must carry the exact outputs of
+	// the payable rows, so the money can only reach those recipients (see
+	// verifySigAllBidTemplates).
 	V4VSplit []CommittedSplitRow `json:"v4vSplit,omitempty"`
 }
 
@@ -335,10 +338,11 @@ type CreateContent struct {
 	SellerWallet string `json:"sellerWallet"`
 	Name         string `json:"name"`
 	// V4VSplit is the OPTIONAL committed value-for-value payout schedule (spec
-	// §6). Each row is {role, recipientPubkey, allocationBps}; the seller keeps
-	// the remainder. It is validated by validateV4VSplit, stored immutably on
-	// the auction, and reproduced exactly by the bidder's pre-signed SETTLE
-	// template.
+	// §6). Each row is {role, recipientPubkey, allocationBps}; a `lightning` row
+	// is {role: "lightning", destination, allocationBps} instead (no P2PK key,
+	// never a settle output). The seller keeps the remainder. It is validated by
+	// validateV4VSplit, stored immutably on the auction, and reproduced exactly
+	// by the bidder's pre-signed SETTLE template.
 	V4VSplit []SplitRow `json:"v4vSplit,omitempty"`
 	// MintURL is the mint this lot escrows against (spec §3.6, handover §6.4):
 	// a ROOT create MUST name it and it must equal the mint the chain commits in
