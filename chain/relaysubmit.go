@@ -37,6 +37,16 @@ type SubmitFailure struct {
 	// or a broadcast that returned no result.  It is false when the chain
 	// itself rejected the transaction and would reject it again.
 	Transient bool
+	// InFlight is true when the node answered "tx already exists in cache":
+	// another submitter already has this transaction.  That is NOT success.
+	// CometBFT answers ErrTxInCache BEFORE CheckTx runs (mempool/clist_mempool.go
+	// returns it from checkTxAsync's cache probe), so nothing was inserted, and
+	// when the winner's CheckTx rejects, the entry is removed and the tx is gone
+	// everywhere.  It is also not a node fault, so it is neither terminal nor
+	// recorded as an error: the event must stay unsettled and be retried until
+	// the state resolves (a commit makes the retry a terminal "already
+	// recorded"; a rejection makes it a fresh CheckTx).
+	InFlight bool
 	// Message is the human-readable reason, unchanged from the text this
 	// package reported before it was typed.
 	Message string
@@ -85,6 +95,21 @@ func appRejectionCode(message string) uint32 {
 func IsTransientSubmit(err error) bool {
 	for err != nil {
 		if failure, ok := err.(*SubmitFailure); ok && failure.Transient {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
+// IsInFlightSubmit reports whether err carries a *SubmitFailure that says the
+// transaction is already in another submitter's mempool ("tx already exists in
+// cache").  Such an event is NOT settled and must not advance the durable
+// cursor: it is retried until the state resolves.  Like IsTransientSubmit it
+// walks the whole wrap chain.
+func IsInFlightSubmit(err error) bool {
+	for err != nil {
+		if failure, ok := err.(*SubmitFailure); ok && failure.InFlight {
 			return true
 		}
 		err = errors.Unwrap(err)
@@ -160,8 +185,8 @@ type RPCSubmitter struct {
 	// takes precedence.
 	RPCURL string
 	// URLs are the validator RPC bases to fan out to.  Success is "at least one
-	// accepted (or already had it in cache)"; the rest only matter when none
-	// accepted.
+	// node INSERTED the tx into its mempool (CheckTx code 0)"; a cache hit is
+	// in-flight, not success, and the rest only matter when none accepted.
 	URLs []string
 	// Timeout bounds one endpoint's submission.  Zero means 20s.
 	Timeout time.Duration
@@ -198,11 +223,13 @@ func (submitter RPCSubmitter) SubmitEvent(ctx context.Context, event Event) (Sub
 	}
 
 	var (
-		accepted  SubmitResult
-		anyOK     bool
-		firstErr  error
-		anyOpen   bool
-		anyFailed bool
+		accepted    SubmitResult
+		anyOK       bool
+		firstErr    error
+		terminalErr error
+		anyOpen     bool
+		anyInFlight bool
+		anyFailed   bool
 	)
 	for _, endpoint := range endpoints {
 		result, err := submitter.submitOne(ctx, endpoint, tx)
@@ -216,13 +243,21 @@ func (submitter RPCSubmitter) SubmitEvent(ctx context.Context, event Event) (Sub
 		if firstErr == nil {
 			firstErr = err
 		}
-		if IsTransientSubmit(err) {
+		switch {
+		case IsTransientSubmit(err):
 			anyOpen = true
+		case IsInFlightSubmit(err):
+			anyInFlight = true
+		default:
+			if terminalErr == nil {
+				terminalErr = err
+			}
 		}
 	}
 	if anyOK {
-		// One endpoint accepting is enough: the tx is in a mempool (or the node
-		// already had it) and will be proposed when that validator's turn comes.
+		// One endpoint accepting is enough: the tx is in a mempool and will be
+		// proposed when that validator's turn comes.  A cache hit on another
+		// endpoint says nothing against it.
 		return accepted, nil
 	}
 	if !anyFailed {
@@ -233,13 +268,25 @@ func (submitter RPCSubmitter) SubmitEvent(ctx context.Context, event Event) (Sub
 		// succeed later; report it as transient regardless of the first error.
 		return SubmitResult{}, &SubmitFailure{Transient: true, Message: firstErr.Error()}
 	}
+	if terminalErr != nil {
+		// A real answer beats a cache hit: the application rejected the tx, and
+		// retrying can never change that.
+		return SubmitResult{}, terminalErr
+	}
+	if anyInFlight {
+		// Every answer was a cache hit.  This is NOT success: return the
+		// in-flight failure so the caller retries and does not settle the event.
+		return SubmitResult{}, firstErr
+	}
 	return SubmitResult{}, firstErr
 }
 
 // submitOne submits tx to a single endpoint.  It classifies the outcome: an
-// accepted tx or one already in the node's cache is success (nil), a CometBFT
-// RPC-layer error object, a transport error, an undecodable body, or a missing
-// result is transient, and an application-level CheckTx rejection is terminal.
+// accepted tx (CheckTx code 0) is success (nil); a cache hit ("tx already
+// exists in cache") is IN-FLIGHT -- another submitter has the tx, this call
+// inserted nothing, and the event must not be settled; a CometBFT RPC-layer
+// error object, a transport error, an undecodable body, or a missing result is
+// transient; and an application-level CheckTx rejection is terminal.
 func (submitter RPCSubmitter) submitOne(ctx context.Context, endpoint string, tx []byte) (SubmitResult, error) {
 	timeout := submitter.Timeout
 	if timeout <= 0 {
@@ -283,10 +330,14 @@ func (submitter RPCSubmitter) submitOne(ctx context.Context, endpoint string, tx
 		if message == "" {
 			message = decoded.Error.Message
 		}
-		// A duplicate the node already has in its mempool is success, not a
-		// failure: it is the same transaction, and it will commit once.
+		// "tx already exists in cache" is NOT success.  CometBFT answers
+		// ErrTxInCache from checkTxAsync's cache probe BEFORE CheckTx runs, so
+		// the tx was not inserted by this call; another submitter has it, and if
+		// that submitter's CheckTx rejects, the cache entry is removed and the tx
+		// is gone everywhere.  Report it as in-flight so the caller keeps the
+		// event unsettled and retries instead of treating it as committed.
 		if strings.Contains(message, "already exists in cache") {
-			return SubmitResult{}, nil
+			return SubmitResult{}, &SubmitFailure{InFlight: true, Message: fmt.Sprintf("tx already in flight: %s", message)}
 		}
 		// The error object carries both the application's rejections and
 		// readiness problems, so read the split off the message: a CheckTx

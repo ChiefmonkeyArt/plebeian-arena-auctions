@@ -317,7 +317,6 @@ func txHash(tx []byte) string {
 type broadcastOutcome struct {
 	kind    broadcastOutcomeKind
 	hash    string
-	note    string
 	late    string
 	message string
 }
@@ -325,8 +324,8 @@ type broadcastOutcome struct {
 type broadcastOutcomeKind int
 
 const (
-	// broadcastAccepted: the tx is in this validator's mempool (or was already
-	// cached there).  A hash may be present.
+	// broadcastAccepted: this node INSERTED the tx into its mempool (CheckTx
+	// code 0).  A hash may be present.
 	broadcastAccepted broadcastOutcomeKind = iota
 	// broadcastTerminal: the application rejected the tx; no validator will
 	// accept it later.
@@ -335,6 +334,11 @@ const (
 	// node may be catching up), or an unreadable answer; the same submit may
 	// succeed later.
 	broadcastTransient
+	// broadcastInFlight: the node answered "tx already exists in cache", which
+	// CometBFT returns BEFORE CheckTx runs.  Another submitter has the tx, but
+	// this call inserted nothing, so it is NOT success -- and if the holder's
+	// CheckTx rejects, the cache entry is removed and the tx is gone.
+	broadcastInFlight
 )
 
 // broadcastTx submits tx to one validator's CometBFT RPC and classifies the
@@ -370,8 +374,12 @@ func broadcastTx(ctx context.Context, client *http.Client, rpcURL string, tx []b
 		if msg == "" {
 			msg = rr.Error.Message
 		}
+		// A cache hit is NOT success: CometBFT answers ErrTxInCache from
+		// checkTxAsync's cache probe BEFORE CheckTx runs, so this call inserted
+		// nothing and the tx is not committed.  Report it as in-flight so a
+		// client never reads "already submitted" as "accepted and pollable".
 		if strings.Contains(msg, "already exists in cache") {
-			return broadcastOutcome{kind: broadcastAccepted, note: "already submitted"}
+			return broadcastOutcome{kind: broadcastInFlight, message: msg}
 		}
 		// Same split as RPCSubmitter: a CheckTx code in the message is the
 		// application's answer (terminal), anything else is a readiness or
@@ -411,10 +419,14 @@ type txPublisher interface {
 // the event to the relay when one is configured (best effort) and submits the tx
 // to EVERY validator's RPC, then reports the HTTP status and the JSON body.
 //
-// ok:true means "accepted and pollable": at least one validator took the tx into
-// its mempool, and the tx hash is always returned so the caller can poll it.  A
-// relay publish on its own is never ok.  With no acceptor, a terminal rejection
-// is a 400 and anything else (all transports down, nodes catching up) is a 503.
+// ok:true means "accepted and pollable": at least one validator INSERTED the tx
+// into its mempool (CheckTx code 0), and the tx hash is always returned so the
+// caller can poll it.  A relay publish on its own is never ok, and a cache hit
+// ("tx already exists in cache") is not ok either -- CometBFT answers it before
+// CheckTx runs, so nothing was inserted.  With no acceptor, a terminal rejection
+// is a 400, a cache hit is a 409 Conflict (distinct and closed, with the hash so
+// the client can still poll), and anything else (all transports down, nodes
+// catching up) is a 503.
 func submitTx(ctx context.Context, client *http.Client, validators []validatorRPC, event Event, tx []byte, publisher txPublisher) (int, map[string]any) {
 	hash := txHash(tx)
 
@@ -430,11 +442,11 @@ func submitTx(ctx context.Context, client *http.Client, validators []validatorRP
 	var (
 		accepted    []string
 		acceptedRPC string
-		note        string
 		late        string
 		terminal    string
 		terminalVia string
 		transient   string
+		inFlight    string
 	)
 	for _, validator := range validators {
 		outcome := broadcastTx(ctx, client, validator.URL, tx)
@@ -443,9 +455,6 @@ func submitTx(ctx context.Context, client *http.Client, validators []validatorRP
 			accepted = append(accepted, validator.Name)
 			if acceptedRPC == "" {
 				acceptedRPC = outcome.hash
-			}
-			if note == "" {
-				note = outcome.note
 			}
 			if late == "" {
 				late = outcome.late
@@ -458,6 +467,10 @@ func submitTx(ctx context.Context, client *http.Client, validators []validatorRP
 			if transient == "" {
 				transient = outcome.message
 			}
+		case broadcastInFlight:
+			if inFlight == "" {
+				inFlight = outcome.message
+			}
 		}
 	}
 
@@ -466,9 +479,6 @@ func submitTx(ctx context.Context, client *http.Client, validators []validatorRP
 			hash = acceptedRPC
 		}
 		out := map[string]any{"ok": true, "hash": hash, "via": strings.Join(accepted, ", ")}
-		if note != "" {
-			out["note"] = note
-		}
 		if late != "" {
 			out["late"] = late
 		}
@@ -476,6 +486,12 @@ func submitTx(ctx context.Context, client *http.Client, validators []validatorRP
 	}
 	if terminal != "" {
 		return http.StatusBadRequest, map[string]any{"ok": false, "error": terminal, "via": terminalVia}
+	}
+	if inFlight != "" {
+		// A cache hit is not success and not a plain retry: another submitter
+		// already has the tx.  409 Conflict is a distinct, closed answer, and the
+		// hash is returned so the client can poll for the real outcome.
+		return http.StatusConflict, map[string]any{"ok": false, "inFlight": true, "error": inFlight, "hash": hash}
 	}
 	if transient == "" {
 		transient = "no validator reachable"

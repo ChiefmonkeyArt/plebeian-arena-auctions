@@ -375,7 +375,13 @@ func (observer *Observer) retryWorker(ctx context.Context) {
 				break
 			}
 			appRejection := IsAppRejection(err)
-			if !IsTransientSubmit(err) && !appRejection {
+			inFlight := IsInFlightSubmit(err)
+			// An in-flight answer is retryable, exactly like a transient
+			// refusal: the tx is not committed, and the state that decides it
+			// (the holder's CheckTx, then a block) has not resolved yet.  It is
+			// NOT bounded by maxAppRetries, because a cache hit is not the
+			// application answering -- only a real rejection is an answer.
+			if !IsTransientSubmit(err) && !appRejection && !inFlight {
 				observer.queue.done(item.event.ID)
 				observer.droppedEvent(item.event, err, true)
 				break
@@ -388,7 +394,9 @@ func (observer *Observer) retryWorker(ctx context.Context) {
 				observer.droppedEvent(item.event, err, true)
 				break
 			}
-			observer.recordError(fmt.Errorf("submit %s: %w", item.event.ID, err))
+			if !inFlight {
+				observer.recordError(fmt.Errorf("submit %s: %w", item.event.ID, err))
+			}
 			if backoff *= 2; backoff > retryBackoffMax {
 				backoff = retryBackoffMax
 			}
@@ -576,11 +584,21 @@ func (observer *Observer) handle(ctx context.Context, event *nostr.Event) {
 
 	result, err := observer.config.Submitter.SubmitEvent(ctx, signed)
 	if err != nil {
-		observer.recordError(fmt.Errorf("submit %s: %w", event.ID, err))
+		// A cache hit ("tx already exists in cache") means another submitter
+		// already has the tx.  It is NOT a committed event and NOT a node fault:
+		// CometBFT answers it before CheckTx runs, so nothing was inserted, and
+		// if the holder's CheckTx rejects, the entry is removed and the tx is
+		// gone.  It must therefore never settle the event or advance the cursor,
+		// and it is not recorded as an error -- it is queued for retry like a
+		// transient refusal, so the state can resolve.
+		inFlight := IsInFlightSubmit(err)
+		if !inFlight {
+			observer.recordError(fmt.Errorf("submit %s: %w", event.ID, err))
+		}
 		// An application rejection is queued too: the committed state it was
 		// decided against may move (a bid published before its create's block),
 		// so the worker retries it a bounded number of times.
-		if IsTransientSubmit(err) || IsAppRejection(err) {
+		if IsTransientSubmit(err) || IsAppRejection(err) || inFlight {
 			if observer.workerRunning() {
 				// Keep the id in seenIDs: the event is queued, and a relay
 				// replay of it must not queue a second copy.  The retry worker

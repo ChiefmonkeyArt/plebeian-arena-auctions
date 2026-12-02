@@ -129,24 +129,52 @@ func TestApiTxAllValidatorsDown(t *testing.T) {
 	}
 }
 
-// TestApiTxAlreadyInCache: a node that already has the tx answers with an error
-// object carrying "already exists in cache".  That is success, and the hash must
-// still be returned so the caller can poll.
-func TestApiTxAlreadyInCache(t *testing.T) {
+// TestApiTxAlreadyInCacheIsNotSuccess: a node that already has the tx answers
+// with an error object carrying "already exists in cache".  CometBFT returns
+// that BEFORE CheckTx runs, so this call inserted nothing and the tx is not
+// committed -- it must never be reported as ok.  It is a distinct, closed 409
+// (not a retryable 503, not a terminal 400), and the hash is still returned so
+// the client can poll for the real outcome.
+func TestApiTxAlreadyInCacheIsNotSuccess(t *testing.T) {
 	cached, _ := fakeRPCServer(t, `{"error":{"message":"tx already exists in cache"}}`)
 	event, tx := apiTxFixture(t, "ApiTx cached")
 
 	status, out := submitTx(context.Background(), http.DefaultClient,
 		[]validatorRPC{{Name: "Validator 3", URL: cached.URL}}, event, tx, nil)
 
-	if status != http.StatusOK || out["ok"] != true {
-		t.Fatalf("status=%d out=%v, want 200 ok", status, out)
+	if out["ok"] == true {
+		t.Fatalf("status=%d out=%v, a cache hit must NOT be reported as ok", status, out)
+	}
+	if status != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 Conflict (distinct and closed, not 200/400/503)", status)
+	}
+	if out["inFlight"] != true {
+		t.Fatalf("out = %v, want inFlight:true so the client can tell it apart from a rejection", out)
+	}
+	if message, _ := out["error"].(string); !strings.Contains(message, "already exists in cache") {
+		t.Fatalf("error = %v, want the node's cache-hit message", out["error"])
 	}
 	if out["hash"] != txHash(tx) {
-		t.Fatalf("hash = %v, want the locally computed %s", out["hash"], txHash(tx))
+		t.Fatalf("hash = %v, want the locally computed %s (so the client can still poll)", out["hash"], txHash(tx))
 	}
-	if out["note"] != "already submitted" {
-		t.Fatalf("note = %v, want already submitted", out["note"])
+}
+
+// TestApiTxCacheHitWithOneAcceptorIsOK: a cache hit on one node does not veto a
+// real insertion on another -- one CheckTx code 0 is enough to be ok.
+func TestApiTxCacheHitWithOneAcceptorIsOK(t *testing.T) {
+	cached, _ := fakeRPCServer(t, `{"error":{"message":"tx already exists in cache"}}`)
+	accept, _ := fakeRPCServer(t, `{"result":{"code":0,"log":"","hash":"CAFE"}}`)
+	event, tx := apiTxFixture(t, "ApiTx cached plus accepted")
+
+	status, out := submitTx(context.Background(), http.DefaultClient,
+		[]validatorRPC{{Name: "Validator 1", URL: cached.URL}, {Name: "Validator 2", URL: accept.URL}},
+		event, tx, nil)
+
+	if status != http.StatusOK || out["ok"] != true {
+		t.Fatalf("status=%d out=%v, want 200 ok when one node inserted the tx", status, out)
+	}
+	if out["hash"] != "CAFE" {
+		t.Fatalf("hash = %v, want the accepting node's hash CAFE", out["hash"])
 	}
 }
 
