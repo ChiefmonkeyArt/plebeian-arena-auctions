@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // outcomeDue says whether bid's committed outcome template is due now, and to
@@ -62,6 +63,38 @@ func (s *State) outcomeDue(bid *Bid, outcome string) (string, error) {
 	return "", errors.New("outcome must be settle or refund")
 }
 
+// v4vLegContext returns, for one stored leg, the bidder's position AFTER that
+// leg and the per-row sats the bidder's still-in-force legs BEFORE it already
+// paid (R2/R3/R6). Legs are walked in committed order, so a leg's position and
+// its alreadyPaid are pure functions of committed facts and agree with what
+// admission derived for the same leg. A leg the lot never promoted (outbid,
+// lost, void) has dropped out of the position and pays nothing toward it.
+func (s *State) v4vLegContext(au *Auction, bid *Bid) (int64, map[string]int64) {
+	var position int64
+	paid := map[string]int64{}
+	for _, id := range au.Bids {
+		b := s.Bids[id]
+		if b == nil || b.Bidder != bid.Bidder || !v4vRowInForce(b.Status) {
+			continue
+		}
+		if id == bid.ID {
+			return position + b.Amount, paid
+		}
+		position += b.Amount
+		if b.OutcomeTemplates == nil {
+			continue
+		}
+		for _, out := range b.OutcomeTemplates.Settle.Outputs {
+			r, err := sigAllOutputRecipient(out.Secret)
+			if err != nil {
+				continue
+			}
+			paid[strings.ToLower(r)] += out.Amount
+		}
+	}
+	return position, paid
+}
+
 // settlementDestinations derives, from committed chain state only, the
 // destination of each output of a bid's outcome template: one recipient per
 // committed V4V split row in order (the seller remainder last) for a settle
@@ -81,7 +114,8 @@ func (s *State) settlementDestinations(bid *Bid, outcome string) ([]string, erro
 		return []string{bid.Wallet}, nil
 	case "settle":
 		if len(au.V4VSplit) > 0 {
-			rows, err := splitSats(au.SellerWallet, au.V4VSplit, bid.Amount, s.Params.Keys)
+			position, paid := s.v4vLegContext(au, bid)
+			rows, err := splitSats(au.SellerWallet, au.V4VSplit, position, bid.Amount, paid, keysetDustFloor(s.Params.InputFeePpk), s.Params.Keys)
 			if err != nil {
 				return nil, fmt.Errorf("sigall settle template: %w", err)
 			}

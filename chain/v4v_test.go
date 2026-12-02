@@ -256,7 +256,11 @@ func v4vBid(t *testing.T, a *App, m *testMint, b bidder, auction string, amount 
 		}
 	}
 	var sout []sigAllTemplateOutput
-	split, err := splitSats(au.SellerWallet, au.V4VSplit, amount, a.st.Params.Keys)
+	own := int64(0)
+	if au.HighBid != "" && a.st.Bids[au.HighBid] != nil && a.st.Bids[au.HighBid].Bidder == b.pub {
+		own = au.HighAmount
+	}
+	split, err := splitSats(au.SellerWallet, au.V4VSplit, own+amount, amount, v4vAlreadyPaid(au, a.st.Bids, b.pub), keysetDustFloor(a.st.Params.InputFeePpk), a.st.Params.Keys)
 	if err != nil {
 		// An admission-refusal test needs a template even when the split cannot
 		// be represented. Build the raw, undecomposed shape (one output per
@@ -392,7 +396,7 @@ func TestV4VRoundingRemainderToSeller(t *testing.T) {
 	rows := []SplitRow{splitRow("v4v", realPub(t, 21), 3333), splitRow("v4v", realPub(t, 22), 3333)}
 	a, m, id, au := v4vCreateApp(t, rows)
 
-	outs, err := splitSats(au.SellerWallet, au.V4VSplit, 100, a.st.Params.Keys)
+	outs, err := splitSats(au.SellerWallet, au.V4VSplit, 100, 100, nil, 1, a.st.Params.Keys)
 	if err != nil {
 		t.Fatalf("split cannot be decomposed: %v", err)
 	}
@@ -444,7 +448,7 @@ func TestV4VRoundingRemainderToSeller(t *testing.T) {
 func TestV4VFullSplitLeavesNoSellerOutput(t *testing.T) {
 	rows := []SplitRow{splitRow("v4v", realPub(t, 21), 5000), splitRow("v4v", realPub(t, 22), 5000)}
 	a, m, id, au := v4vCreateApp(t, rows)
-	outs, err := splitSats(au.SellerWallet, au.V4VSplit, 200, a.st.Params.Keys)
+	outs, err := splitSats(au.SellerWallet, au.V4VSplit, 200, 200, nil, 1, a.st.Params.Keys)
 	if err != nil {
 		t.Fatalf("split cannot be decomposed: %v", err)
 	}
@@ -624,7 +628,7 @@ func TestV4VLightningShareFallsToSellerRemainder(t *testing.T) {
 	recipient := realPub(t, 21)
 	rows := []SplitRow{splitRow("v4v", recipient, 3000), lightningRow("seller@example.com", 2000)}
 	a, _, _, au := v4vCreateApp(t, rows)
-	outs, err := splitSats(au.SellerWallet, au.V4VSplit, 100, a.st.Params.Keys)
+	outs, err := splitSats(au.SellerWallet, au.V4VSplit, 100, 100, nil, 1, a.st.Params.Keys)
 	if err != nil {
 		t.Fatalf("split cannot be decomposed: %v", err)
 	}

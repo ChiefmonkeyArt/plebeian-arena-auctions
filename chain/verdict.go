@@ -242,6 +242,12 @@ type ParamsContent struct {
 	MintURL       string            `json:"mint_url"`
 	KeysetID      string            `json:"keyset_id"`
 	Keys          map[string]string `json:"keys"`
+	// InputFeePpk is NUT-02's input_fee_ppk for the pinned keyset, published so
+	// a relay-only client derives the same dust floor keysetDustFloor(ppk) the
+	// chain enforces when it decides whether a v4v row is paid or deferred
+	// (spec §6, R1-R5). It is a committed term (it is also in Params, so it
+	// moves params_version).
+	InputFeePpk int64 `json:"input_fee_ppk"`
 	// SettlementSafetySec is how long after the end a bid itself establishes
 	// the settlement must land; BidToConsensusLatencySec covers the bidder's
 	// clock to the admitting block (spec §2.1).
@@ -684,7 +690,7 @@ func BuildParamsEvent(sk *btcec.PrivateKey, p Params, height int64, appHashHex s
 	}
 	c := ParamsContent{
 		Schema: ParamsSchema, Height: height, AppHash: appHashHex, ParamsVersion: paramsVersion(p),
-		GroupKey: p.GroupKey, MintURL: p.MintURL, KeysetID: p.KeysetID, Keys: p.Keys,
+		GroupKey: p.GroupKey, MintURL: p.MintURL, KeysetID: p.KeysetID, Keys: p.Keys, InputFeePpk: p.InputFeePpk,
 		SettlementSafetySec: p.SettlementSafetySec, BidToConsensusLatencySec: p.BidToConsensusLatencySec,
 		MinIncrementBps: effectiveMinIncrementBps(p),
 		MinWindowSec:    p.MinWindowSec, MaxWindowSec: p.MaxWindowSec,

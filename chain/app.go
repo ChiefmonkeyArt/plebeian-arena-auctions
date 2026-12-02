@@ -55,6 +55,15 @@ type Params struct {
 	// unset value out of the encoding, so existing state re-encodes and hashes
 	// byte-identically.
 	MinIncrementBps int64 `json:"minIncrementBps,omitempty"`
+	// InputFeePpk is NUT-02's input_fee_ppk for the pinned keyset: sats of
+	// input fee per 1000 sats. It fixes the DUST FLOOR
+	// keysetDustFloor(InputFeePpk) = ceil(InputFeePpk/1000)+1, the smallest
+	// output worth minting/spending, which decides whether a v4v row's share is
+	// paid by a leg or deferred to a later one (R1-R5, spec §6). It is
+	// COMMITTED (it rides in the app hash) so the chain and the app derive the
+	// same floor; omitempty keeps a zero-fee keyset's encoding -- and therefore
+	// params_version -- byte-identical to a chain that never carried it.
+	InputFeePpk int64 `json:"input_fee_ppk,omitempty"`
 	// Validators is the verdict-publish roster (spec §9, REPLY §3.4): each
 	// validator's own Nostr pubkey, moniker and index.  It lives in Params, so
 	// it is inside the AppHash -- a state commitment (kind 1447) commits to the
@@ -1008,7 +1017,11 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	// two spends the escrow may ever make (spec §1.2). A bid without them, or
 	// with a template not locked to the committed seller/bidder keys, is
 	// refused by name -- there is no fallback and no server-side synthesis.
-	if err := verifySigAllBidTemplates(au, &b, s.Params); err != nil {
+	// The V4V split rule needs the bidder's position AFTER this leg and what
+	// the bidder's still-in-force legs already paid each row (R2/R3/R6): both
+	// are pure functions of committed facts, so the template is judged against
+	// exactly the numbers a later settle derives.
+	if err := verifySigAllBidTemplates(au, &b, s.Params, own+b.Amount, v4vAlreadyPaid(au, s.Bids, ev.Pubkey)); err != nil {
 		return err
 	}
 	if !apply {

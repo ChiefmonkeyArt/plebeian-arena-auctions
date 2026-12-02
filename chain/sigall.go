@@ -445,7 +445,7 @@ func verifySigAllBidderSignature(spendPublicKey, digestHex, signatureHex string)
 // An output that re-locks the escrow to the committee key is refused FIRST and
 // by name: it is forbidden outright (spec section 4), not merely a wrong
 // destination, because it would leave the committee able to spend alone.
-func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params) error {
+func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params, position int64, alreadyPaid map[string]int64) error {
 	if content.OutcomeTemplates == nil {
 		return errors.New("sigall bid must publish outcome_templates carrying the bidder's pre-signed settle and refund templates")
 	}
@@ -485,18 +485,21 @@ func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params) e
 		}
 		if e.name == "settle" && len(au.V4VSplit) > 0 {
 			// The settle template must reproduce the committed V4V split
-			// EXACTLY: one output per committed row (same recipient, same
-			// amount, same order) plus the seller remainder. This runs before
-			// any generic amount check so an omitting, adding, reordering or
+			// EXACTLY: one output per PAYABLE row this leg owes (same recipient,
+			// same amount, same order) plus the seller remainder. A row whose
+			// owed share is below the dust floor is omitted (R1); a row that is
+			// owed must be paid its make-up exactly. This runs before any
+			// generic amount check so an omitting, adding, reordering or
 			// repricing template is refused by its own name. The mint knows
 			// nothing about V4V -- this is the protocol rule (spec §6/§1.3).
-			if err := settleMatchesSplit(au, content.Amount, template, params.KeysetID, params.Keys); err != nil {
+			floor := keysetDustFloor(params.InputFeePpk)
+			if err := settleMatchesSplit(au, position, content.Amount, alreadyPaid, floor, template, params.KeysetID, params.Keys); err != nil {
 				return err
 			}
 			// Every split output is held to the same strict destination parser
 			// as a single-destination settle: the committed row's recipient is
 			// the only key that may appear, in the one canonical shape.
-			expected, err := splitSats(au.SellerWallet, au.V4VSplit, content.Amount, params.Keys)
+			expected, err := splitSats(au.SellerWallet, au.V4VSplit, position, content.Amount, alreadyPaid, floor, params.Keys)
 			if err != nil {
 				return fmt.Errorf("sigall settle template: %w", err)
 			}

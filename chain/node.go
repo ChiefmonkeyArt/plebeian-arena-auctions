@@ -164,6 +164,12 @@ func cmdInit(args []string) {
 	var keys struct {
 		Keysets []struct {
 			Keys map[string]string `json:"keys"`
+			// InputFeePpk is NUT-02's own field: sats of input fee per 1000
+			// sats. It is read from the mint's /v1/keys response and committed
+			// in Params so the dust floor keysetDustFloor(InputFeePpk) is a
+			// chain fact the app derives identically (spec §6, R1-R5). A mint
+			// that omits it reads as 0 (floor 1), which is the deployed case.
+			InputFeePpk int64 `json:"input_fee_ppk"`
 		} `json:"keysets"`
 	}
 	mustGetJSON(*mint+"/v1/keys/"+kid, &keys)
@@ -208,7 +214,7 @@ func cmdInit(args []string) {
 		check(os.WriteFile(filepath.Join(homeOf(*root, i), "config", "verdict_key.json"), kb, 0o600))
 		roster = append(roster, ValidatorKey{Pubkey: NostrPubkeyHex(sk), Name: names[i], Index: i + 1})
 	}
-	params := Params{MintURL: *mint, KeysetID: kid, Keys: keys.Keysets[0].Keys, GroupKey: groupKey, FrostPublic: pkp, ValidatorNames: names,
+	params := Params{MintURL: *mint, KeysetID: kid, Keys: keys.Keysets[0].Keys, InputFeePpk: keys.Keysets[0].InputFeePpk, GroupKey: groupKey, FrostPublic: pkp, ValidatorNames: names,
 		// Spec §10: MinWindowSec 60, MaxWindowSec 900, settlement_safety 900,
 		// bid_to_consensus_latency 15, MinDurationSec 20, MaxDurationSec 259200
 		// (3 days). MaxTotalExtension is removed entirely.

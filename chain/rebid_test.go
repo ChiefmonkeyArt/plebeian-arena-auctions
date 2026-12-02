@@ -425,9 +425,11 @@ func TestSettleRequiresWonStatus(t *testing.T) {
 
 // --- V4V per leg ----------------------------------------------------------
 
-// 12. With a committed split, each leg's settle template pays the split of ITS
-// OWN amount; the seller takes each leg's remainder; the line items sum to the
-// position; and a delta the split cannot represent is REFUSED at admission.
+// 12. With a committed split, each leg's settle template pays what THAT leg
+// owes the split on the bidder's cumulative position; the seller takes each
+// leg's remainder; the line items sum to the position. A leg whose cumulative
+// position owes the row nothing more is ACCEPTED with the row omitted (R1/R4),
+// not refused: its sats stay with the seller and keep accumulating.
 func TestV4VMultiLegSigningOutputsSumToPosition(t *testing.T) {
 	rows := []SplitRow{splitRow("v4v", realPub(t, 31), 2500)} // 25% to one recipient
 	a, m, id, _ := v4vCreateApp(t, rows)
@@ -448,13 +450,22 @@ func TestV4VMultiLegSigningOutputsSumToPosition(t *testing.T) {
 	if a.st.Auctions[id].HighAmount != 500 {
 		t.Fatalf("position = %d, want 500", a.st.Auctions[id].HighAmount)
 	}
-	finalize(t, a, 13, tNow+101) // close: both legs won
-	if bidSum(a.st, id, "won") != 500 {
-		t.Fatalf("Σ won legs = %d, want 500", bidSum(a.st, id, "won"))
+	// A third leg whose cumulative position (503) owes the row nothing more
+	// (floor(503*2500/10000) = 125 = already paid) is ACCEPTED with the row
+	// omitted: R1 defers it, the 3 sats stay with the seller. Pin the raise to
+	// its 1-sat minimum so the 3-sat self-raise clears the floor.
+	a.st.Params.MinIncrementBps = 1
+	ev3, _ := v4vBid(t, a, m, alice, id, 3, "cc", nil, nil)
+	if err := a.st.applyBid(ev3, tNow, 13, true, true); err != nil {
+		t.Fatalf("a deferred leg must be accepted, not refused: %v", err)
+	}
+	finalize(t, a, 14, tNow+101) // close: every leg won
+	if bidSum(a.st, id, "won") != 503 {
+		t.Fatalf("Σ won legs = %d, want 503", bidSum(a.st, id, "won"))
 	}
 
 	var paid, toRecipient int64
-	for _, evID := range []string{ev1.ID, ev2.ID} {
+	for _, evID := range []string{ev1.ID, ev2.ID, ev3.ID} {
 		tpl, outs, err := a.st.settlementOutputs(a.st.Bids[evID], "settle")
 		if err != nil {
 			t.Fatalf("the winning leg must yield signing outputs: %v", err)
@@ -466,28 +477,14 @@ func TestV4VMultiLegSigningOutputsSumToPosition(t *testing.T) {
 			}
 		}
 	}
-	if paid != 500 {
-		t.Fatalf("Σ signed line items = %d, want the position 500", paid)
+	if paid != 503 {
+		t.Fatalf("Σ signed line items = %d, want the position 503", paid)
 	}
-	// floor(300*2500/10000) + floor(200*2500/10000) = 75 + 50 = 125, which is
-	// floor(500*2500/10000): the per-leg rounding costs nothing here.
+	// floor(300*2500/10000) + floor(200*2500/10000) = 75 + 50 = 125, and the
+	// 3-sat leg owes nothing more (floor(503*2500/10000) = 125 = already paid),
+	// so the recipient still receives exactly 125 = floor(503*2500/10000).
 	if toRecipient != 125 {
 		t.Fatalf("the recipient receives %d, want 75+50=125", toRecipient)
-	}
-
-	// A delta below the split's representability floor is REFUSED AT ADMISSION
-	// (not void).  The raise rule is a Params term now, so pin it to its 1-sat
-	// minimum (1 bp of the top) and the 3-sat leg clears the floor; but
-	// floor(3*2500/10000) = 0, so the committed split cannot represent it.
-	a.st.Params.MinIncrementBps = 1
-	ev3, _ := v4vBid(t, a, m, alice, id, 3, "cc", nil, nil) // floor(3*0.25) = 0
-	err := a.st.applyBid(ev3, tNow, 18, true, true)
-	var late *lateBid
-	if err == nil || errors.As(err, &late) {
-		t.Fatalf("an unrepresentable delta must be refused outright, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "rounds to 0 sats") {
-		t.Fatalf("refusal must name the representability rule, got %v", err)
 	}
 }
 

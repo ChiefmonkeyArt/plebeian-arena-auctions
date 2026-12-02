@@ -266,15 +266,36 @@ chosen later cannot be in it.
   onward off-chain. No other role may carry a destination. On-chain the chain holds no
   discharge record; discharge is a public, sender-authored receipt off-chain.
 - **Immutable after first publish** — the split is a money field (§8), `destination` included.
-- **The settle template must match the committed split exactly**: same recipients, amounts and
-  order, over the **payable** rows only (a `lightning` row contributes no output). A template
-  that omits, adds, reorders or reprices a payable row is refused by name. **The mint knows
-  nothing about V4V** — this is a protocol rule, not a mint rule.
+- **Dust deferral with accumulation (R1–R5).** A row is paid only what **this leg** owes it,
+  and only when that is at least the mint's dust floor
+  `keysetDustFloor(input_fee_ppk) = ceil(input_fee_ppk / 1000) + 1` (NUT-02's own
+  `input_fee_ppk`, committed in the params event as `input_fee_ppk`):
+  - **R1** A row whose owed share is below the floor is **omitted from that leg's pre-signed
+    template**; its sats stay with the seller. It is **never** a refusal of the bid.
+  - **R2** `owed(row) = floor(P × bps / 10000) − alreadyPaid(row)`, where `P` is the
+    **bidder's position after this leg** (never the delta, never the lot total) and
+    `alreadyPaid(row)` is what that bidder's still-in-force legs (`leading`/`won`) have already
+    paid the row.
+  - **R3** A **fresh lead** (a bid that dethrones another bidder) starts clean: the dethroned
+    bidder's legs are `outbid` and refunded, so his `alreadyPaid` is 0 and this leg pays the
+    **full** `floor(P × bps / 10000)` of its own position.
+  - **R4** **Accumulation**: a share omitted at a smaller position is inherited; when a later
+    leg makes `floor(P × bps / 10000) − alreadyPaid` reach the floor, that difference is paid.
+  - **R5** Rounding is always `floor` on the cumulative position; the remainder — including
+    every omitted leg — stays with the seller. The make-up is capped at this leg's own escrow
+    (`min(owed, delta)`); any excess keeps accumulating, so the seller remainder is never
+    negative.
+- **The settle template must match what this leg owes, exactly**: the rows that are owed
+  (`owed ≥ floor`), each decomposed into the pinned denominations (rows in committed order), plus
+  the seller remainder. A template that pays a pro-rata of the delta instead of the make-up, or
+  omits a row whose share is `≥` the floor, or adds, reorders or reprices a payable row, is
+  refused by name. **The mint knows nothing about V4V** — this is a protocol rule, not a mint
+  rule.
 - **A refund template must not carry a split row.**
-- Rounding: floor payable rows, remainder to the seller, so the outputs sum to the bid
-  **exactly**. A payable row that rounds to 0 sats refuses the bid (the loss guard); a
-  `lightning` row that rounds to 0 sats is still just an obligation of 0 sats and refuses
-  nothing, because it cannot strand escrow.
+- **Representability is a SEPARATE limit from dust**: a row that is legitimately owed but the
+  pinned keyset cannot mint at all (denominations are powers of two) is an **error**, not a
+  deferral — do not conflate the two. A `lightning` row is never a template output, so it has no
+  dust or representability rule here: it is an obligation the seller carries onward off-chain.
 
 ---
 
@@ -362,6 +383,7 @@ canonical auction is the **latest accepted** version by `created_at`.
 | `MaxDurationSec` | **259200** (3 days) | **raised from 7200** — a fixed lot's duration IS its life, and the lock derives from it, so the cap protects bidders from a seller-locked marathon. Staging: 3 days now, 30 days (2592000) when the demo is a testing ground no longer. |
 | `MaxTotalExtension` | **removed** | |
 | `Threshold` | 3 | FROST 3-of-4 |
+| `input_fee_ppk` | committed (NUT-02) | the mint's input fee per 1000 sats; fixes the v4v dust floor `ceil(input_fee_ppk/1000)+1` (§6, R1–R5). A fee of 0 (the deployed mint) makes the floor 1 sat, so "owed < floor" is "owed == 0". |
 | `LockMarginSec` | **retired as a lock driver** | its only remaining meaning is the settlement safety |
 
 ---
