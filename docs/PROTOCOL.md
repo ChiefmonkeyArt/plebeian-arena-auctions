@@ -252,16 +252,19 @@ Committed **at auction creation**, because the settle template is pre-signed and
 chosen later cannot be in it.
 
 - Rows: `{role: "validator" | "v4v", recipient_pubkey, allocation_bps}`, integer bps, plus
-  `{role: "lightning", destination, allocation_bps}` rows (below).
+  `{role: "lightning", recipient_pubkey, destination, allocation_bps}` rows (below).
 - `seller_remainder_bps = 10000 − Σ(allocations)` — **all** rows count, including `lightning`.
-  Duplicate recipient pubkeys refused.
+  Duplicate recipient identities refused (compared by x-coordinate, across all rows).
 - Role set exactly `validator | v4v | lightning`. Total ≤ 10000.
-- **`lightning` rows are custodial obligations, not payouts.** A `lightning` row names a
-  `destination` (a lud16 address or an LNURL) that the **seller** owes the share to. It
-  carries **no usable P2PK key**, its destinations are unique across lightning rows, and it is
-  **never a settle template output** — its share falls to the seller remainder, which the
-  seller then owes onward off-chain. No other role may carry a destination. On-chain the chain
-  holds no discharge record; discharge is a public, sender-authored receipt off-chain.
+- **`lightning` rows are custodial obligations, not payouts.** A `lightning` row's
+  `recipient_pubkey` is the recipient's **x-only identity** (exactly 64 lowercase hex, no
+  `02`/`03` prefix — it binds the recipient a kind-1454 receipt must be authored by, and is
+  **not** a usable NUT-11 P2PK lock key), and its `destination` (a lud16 address or an LNURL)
+  is where the **seller** owes the share. A compressed payout key on a `lightning` row is
+  refused; destinations are unique across lightning rows; the row is **never a settle
+  template output** — its share falls to the seller remainder, which the seller then owes
+  onward off-chain. No other role may carry a destination. On-chain the chain holds no
+  discharge record; discharge is a public, sender-authored receipt off-chain.
 - **Immutable after first publish** — the split is a money field (§8), `destination` included.
 - **The settle template must match the committed split exactly**: same recipients, amounts and
   order, over the **payable** rows only (a `lightning` row contributes no output). A template

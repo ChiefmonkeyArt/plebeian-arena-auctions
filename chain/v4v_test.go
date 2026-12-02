@@ -512,22 +512,31 @@ func TestV4VSettleTemplateDestinationIsPerRow(t *testing.T) {
 
 // --- lightning rows (custodial Lightning destination, spec §6) --------------
 
-// lightningRow builds a create-payload `lightning` row: a committed destination
-// and NO P2PK key. Its share is never a template output (it falls to the seller
-// remainder), so the chain records an obligation rather than a payout.
+// lightningRow builds a create-payload `lightning` row with a deterministic x-only
+// identity derived from its destination, so call sites that do not care about the
+// identity stay short. The identity is the recipient's 64-hex x-only pubkey; the
+// row carries no compressed P2PK key and its share is never a template output.
 func lightningRow(destination string, bps int64) SplitRow {
-	return SplitRow{Role: "lightning", Destination: destination, AllocationBps: json.Number(strconv.FormatInt(bps, 10))}
+	return lightningRowWith(templateNonce("lightning-identity:"+destination, 0), destination, bps)
 }
 
-// A lightning row is admitted at create, stored with its destination and no
-// P2PK key, and ordered after every validator/v4v row.
+// lightningRowWith builds a `lightning` row with an explicit x-only identity.
+func lightningRowWith(identity, destination string, bps int64) SplitRow {
+	return SplitRow{Role: "lightning", RecipientPubkey: identity, Destination: destination,
+		AllocationBps: json.Number(strconv.FormatInt(bps, 10))}
+}
+
+// A lightning row is admitted at create, stored with its x-only identity and its
+// destination, and ordered after every validator/v4v row. The identity is in the
+// committed JSON the receipt's authorship check reads.
 func TestV4VLightningRowAdmittedAtCreate(t *testing.T) {
 	s := newState()
 	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
 	seller := newBidder(t)
+	identity := realPub(t, 22)[2:] // the x-coordinate, no 02/03 prefix
 	c := baseCreate()
 	// deliberately lightning before validator: the committed order is canonicalised.
-	c.V4VSplit = []SplitRow{lightningRow("seller@example.com", 2000), splitRow("validator", realPub(t, 21), 500)}
+	c.V4VSplit = []SplitRow{lightningRowWith(identity, "seller@example.com", 2000), splitRow("validator", realPub(t, 21), 500)}
 	ev := createWithD(t, seller.sk, string(must(json.Marshal(c))), tNow)
 	if err := s.applyCreate(ev, tNow, 1, true); err != nil {
 		t.Fatalf("a create with a lightning row was refused: %v", err)
@@ -540,8 +549,16 @@ func TestV4VLightningRowAdmittedAtCreate(t *testing.T) {
 		t.Fatalf("canonical order must be validator < v4v < lightning: %+v", au.V4VSplit)
 	}
 	got := au.V4VSplit[1]
-	if got.Destination != "seller@example.com" || got.RecipientPubkey != "" {
-		t.Fatalf("a lightning row must carry the destination and no P2PK key: %+v", got)
+	if got.RecipientPubkey != identity || got.Destination != "seller@example.com" {
+		t.Fatalf("a lightning row must store the x-only identity and the destination: %+v", got)
+	}
+	// The committed row JSON must carry the identity: the 1454 receipt binds to it.
+	committed, err := json.Marshal(au)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(committed), `"recipientPubkey":"`+identity+`"`) {
+		t.Fatalf("the committed row JSON must carry the x-only identity %q: %s", identity, committed)
 	}
 }
 
@@ -553,13 +570,28 @@ func TestV4VLightningRowShapeRefusedByName(t *testing.T) {
 		want string
 	}{
 		"no destination": {[]SplitRow{lightningRow("", 2000)}, "v4v_split_destination_missing"},
-		"carries a P2PK key": {[]SplitRow{{
-			Role: "lightning", RecipientPubkey: realPub(t, 21), Destination: "seller@example.com", AllocationBps: json.Number("2000"),
-		}}, "v4v_split_lightning_key_present"},
+		"compressed P2PK key": {[]SplitRow{
+			lightningRowWith(realPub(t, 21), "seller@example.com", 2000),
+		}, "v4v_split_lightning_key_present"},
+		"empty identity": {[]SplitRow{
+			lightningRowWith("", "seller@example.com", 2000),
+		}, "v4v_split_recipient_invalid"},
+		"malformed identity": {[]SplitRow{
+			lightningRowWith("abc123", "seller@example.com", 2000),
+		}, "v4v_split_recipient_invalid"},
 		"zero bps": {[]SplitRow{lightningRow("seller@example.com", 0)}, "v4v_split_bps_out_of_range"},
 		"duplicate destination": {[]SplitRow{
-			lightningRow("dup@example.com", 1000), lightningRow("dup@example.com", 1000),
+			lightningRowWith(realPub(t, 30)[2:], "dup@example.com", 1000),
+			lightningRowWith(realPub(t, 31)[2:], "dup@example.com", 1000),
 		}, "v4v_split_duplicate_destination"},
+		"duplicate lightning identity": {[]SplitRow{
+			lightningRowWith(realPub(t, 32)[2:], "first@example.com", 1000),
+			lightningRowWith(realPub(t, 32)[2:], "second@example.com", 1000),
+		}, "v4v_split_duplicate_recipient"},
+		"identity shared with a v4v row": {[]SplitRow{
+			splitRow("v4v", realPub(t, 33), 1000),
+			lightningRowWith(realPub(t, 33)[2:], "seller@example.com", 1000),
+		}, "v4v_split_duplicate_recipient"},
 		"unknown role": {[]SplitRow{{
 			Role: "lightningz", Destination: "seller@example.com", AllocationBps: json.Number("2000"),
 		}}, "v4v_split_role_unknown"},
@@ -718,8 +750,9 @@ func TestV4VSettleTemplatePayingLightningShareOnChainRefused(t *testing.T) {
 // either input order, and a supersession that only reorders them is not an
 // immutable change (the documented "a cosmetic reorder is not a change").
 func TestV4VLightningCanonicalOrderIsTotal(t *testing.T) {
-	forward := []SplitRow{lightningRow("alpha@example.com", 1000), lightningRow("beta@example.com", 500)}
-	reversed := []SplitRow{lightningRow("beta@example.com", 500), lightningRow("alpha@example.com", 1000)}
+	idA, idB := realPub(t, 42)[2:], realPub(t, 43)[2:]
+	forward := []SplitRow{lightningRowWith(idA, "alpha@example.com", 1000), lightningRowWith(idB, "beta@example.com", 500)}
+	reversed := []SplitRow{lightningRowWith(idB, "beta@example.com", 500), lightningRowWith(idA, "alpha@example.com", 1000)}
 
 	canonical, err := validateV4VSplit(forward)
 	if err != nil {
@@ -732,8 +765,10 @@ func TestV4VLightningCanonicalOrderIsTotal(t *testing.T) {
 	if !splitEqual(canonical, other) {
 		t.Fatalf("the canonical split must not depend on input order: %+v vs %+v", canonical, other)
 	}
-	if canonical[0].Destination != "alpha@example.com" || canonical[1].Destination != "beta@example.com" {
-		t.Fatalf("lightning rows must sort by destination: %+v", canonical)
+	// The identity is the tie-break now that a lightning row carries one, so the
+	// canonical order is ascending x-only identity regardless of input order.
+	if canonical[0].RecipientPubkey >= canonical[1].RecipientPubkey {
+		t.Fatalf("lightning rows must sort by ascending x-only identity: %+v", canonical)
 	}
 
 	// A supersession that only reorders the rows is accepted, not refused as
@@ -757,35 +792,47 @@ func TestV4VLightningCanonicalOrderIsTotal(t *testing.T) {
 	}
 }
 
-// The destination is part of the immutable split: a supersession that changes
-// it is refused by name and the stored row is left untouched.
-func TestV4VLightningDestinationImmutable(t *testing.T) {
-	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
-	seller := newBidder(t)
-	c := baseCreate()
-	c.V4VSplit = []SplitRow{lightningRow("first@example.com", 2000)}
-	root := createWithD(t, seller.sk, string(must(json.Marshal(c))), tNow)
-	if err := s.applyCreate(root, tNow, 1, true); err != nil {
-		t.Fatalf("fixture root create refused: %v", err)
+// The destination AND the x-only identity are part of the immutable split: a
+// supersession that changes either is refused by name and the stored row is
+// left untouched.
+func TestV4VLightningRowImmutable(t *testing.T) {
+	identity := realPub(t, 40)[2:]
+	cases := map[string]SplitRow{
+		"destination changed": lightningRowWith(identity, "second@example.com", 2000),
+		"identity changed":    lightningRowWith(realPub(t, 41)[2:], "first@example.com", 2000),
 	}
-	coord := coordOf(root.Pubkey, "v4v-lot")
-	au := s.Auctions[coord]
-	if au == nil || len(au.V4VSplit) != 1 || au.V4VSplit[0].Destination != "first@example.com" {
-		t.Fatalf("fixture split wrong: %+v", au)
-	}
+	for name, mutated := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := newState()
+			s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+			seller := newBidder(t)
+			c := baseCreate()
+			c.V4VSplit = []SplitRow{lightningRowWith(identity, "first@example.com", 2000)}
+			root := createWithD(t, seller.sk, string(must(json.Marshal(c))), tNow)
+			if err := s.applyCreate(root, tNow, 1, true); err != nil {
+				t.Fatalf("fixture root create refused: %v", err)
+			}
+			coord := coordOf(root.Pubkey, "v4v-lot")
+			au := s.Auctions[coord]
+			if au == nil || len(au.V4VSplit) != 1 ||
+				au.V4VSplit[0].RecipientPubkey != identity || au.V4VSplit[0].Destination != "first@example.com" {
+				t.Fatalf("fixture split wrong: %+v", au)
+			}
 
-	// A supersession for the same (seller, d) that changes ONLY the destination
-	// is refused by name; everything else is identical.
-	c2 := baseCreate()
-	c2.V4VSplit = []SplitRow{lightningRow("second@example.com", 2000)}
-	ev := createWithTags(t, seller.sk, string(must(json.Marshal(c2))), tNow+20,
-		[][]string{{"e", au.RootID}})
-	err := s.applyCreate(ev, tNow+20, 3, true)
-	if err == nil || err.Error() != "immutable_field_changed V4VSplit" {
-		t.Fatalf("want immutable_field_changed V4VSplit, got %v", err)
-	}
-	if got := s.Auctions[coord].V4VSplit[0].Destination; got != "first@example.com" {
-		t.Fatalf("the stored destination must be untouched, got %q", got)
+			// A supersession for the same (seller, d) that changes ONLY one field
+			// is refused by name; everything else is identical.
+			c2 := baseCreate()
+			c2.V4VSplit = []SplitRow{mutated}
+			ev := createWithTags(t, seller.sk, string(must(json.Marshal(c2))), tNow+20,
+				[][]string{{"e", au.RootID}})
+			err := s.applyCreate(ev, tNow+20, 3, true)
+			if err == nil || err.Error() != "immutable_field_changed V4VSplit" {
+				t.Fatalf("want immutable_field_changed V4VSplit, got %v", err)
+			}
+			got := s.Auctions[coord].V4VSplit[0]
+			if got.RecipientPubkey != identity || got.Destination != "first@example.com" {
+				t.Fatalf("the stored row must be untouched, got %+v", got)
+			}
+		})
 	}
 }

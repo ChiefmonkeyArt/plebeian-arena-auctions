@@ -138,8 +138,9 @@ type Auction struct {
 	// set once, at the create, and is an IMMUTABLE money field (spec §8): no
 	// later event may change it. Each row names a payout recipient and an
 	// integer basis-point share; the seller keeps 10000-sum(allocationBps). A
-	// `lightning` row names a custodial `destination` instead of a P2PK key and
-	// is never a settle output -- its share also falls to the seller remainder.
+	// `lightning` row names the recipient's x-only identity and a custodial
+	// `destination` instead of a P2PK lock key and is never a settle output --
+	// its share also falls to the seller remainder.
 	// The bidder's pre-signed SETTLE template must carry the exact outputs of
 	// the payable rows, so the money can only reach those recipients (see
 	// verifySigAllBidTemplates).
@@ -339,8 +340,9 @@ type CreateContent struct {
 	Name         string `json:"name"`
 	// V4VSplit is the OPTIONAL committed value-for-value payout schedule (spec
 	// §6). Each row is {role, recipientPubkey, allocationBps}; a `lightning` row
-	// is {role: "lightning", destination, allocationBps} instead (no P2PK key,
-	// never a settle output). The seller keeps the remainder. It is validated by
+	// is {role: "lightning", recipientPubkey: <x-only identity>, destination,
+	// allocationBps} instead (no usable P2PK lock key, never a settle output).
+	// The seller keeps the remainder. It is validated by
 	// validateV4VSplit, stored immutably on the auction, and reproduced exactly
 	// by the bidder's pre-signed SETTLE template.
 	V4VSplit []SplitRow `json:"v4vSplit,omitempty"`

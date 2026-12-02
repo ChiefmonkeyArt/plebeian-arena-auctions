@@ -13,8 +13,10 @@ package main
 //
 // WHAT THIS FILE DOES. It gives an auction create payload an OPTIONAL `v4vSplit`:
 // rows {role, recipientPubkey, allocationBps} where role is exactly "validator"
-// or "v4v", plus {role: "lightning", destination, allocationBps} rows that name
-// a custodial Lightning destination and carry no P2PK key. The split is
+// or "v4v", plus {role: "lightning", recipientPubkey (x-only identity),
+// destination, allocationBps} rows. A lightning row's recipient is the
+// recipient's 64-hex x-only identity (the 1454 receipt's authorship check
+// compares against it), NOT a usable P2PK lock key. The split is
 // validated strictly, stored IMMUTABLY on the auction (a money field, spec §8),
 // and reproduced EXACTLY by the bidder's pre-signed SETTLE template. The chain
 // verifies the template's outputs against the committed split at admission
@@ -57,9 +59,10 @@ const (
 	roleV4V       = "v4v"       // value-for-value recipient (must be > 0 bps)
 	// roleLightning is a Lightning-destination row (spec §6, DESIGN-v4v-
 	// lightning-destination-and-receipt.md). It is a CUSTODIAL obligation, not
-	// a P2PK payout: it names a `destination` (a lud16 address or an LNURL) the
-	// seller owes the sats to, carries NO usable P2PK key, and is NEVER a
-	// template output -- its share falls to the seller remainder, and the seller
+	// a P2PK payout: it names the recipient's x-only IDENTITY (64-hex, no 02/03
+	// prefix -- not a usable P2PK lock key) and a `destination` (a lud16 address
+	// or an LNURL) the seller owes the sats to, and it is NEVER a template
+	// output -- its share falls to the seller remainder, and the seller
 	// discharges the obligation off-chain (must be > 0 bps).
 	roleLightning = "lightning"
 )
@@ -83,10 +86,11 @@ type SplitRow struct {
 }
 
 // CommittedSplitRow is a validated split row as stored immutably on the auction.
-// AllocationBps is an integer basis-point share. Destination is set only on a
-// `lightning` row; every other row has an empty Destination and a P2PK
-// RecipientPubkey instead. Because splitEqual compares rows as whole structs, a
-// destination is part of "the split is immutable" (spec §8).
+// AllocationBps is an integer basis-point share. A payable row's RecipientPubkey
+// is its compressed P2PK key; a `lightning` row's is the recipient's 64-hex
+// X-ONLY identity (never a P2PK lock), and only a `lightning` row carries a
+// Destination. Because splitEqual compares rows as whole structs, both the
+// identity and the destination are part of "the split is immutable" (spec §8).
 type CommittedSplitRow struct {
 	Role            string `json:"role"`
 	RecipientPubkey string `json:"recipientPubkey"`
@@ -147,19 +151,24 @@ func parseBps(n json.Number) (int64, error) {
 // own error name so a refusal is diagnosable (spec §6):
 //
 //   - role set is exactly {validator, v4v, lightning}        v4v_split_role_unknown
-//   - recipient is a compressed secp256k1 payout key         v4v_split_recipient_invalid
+//   - a payable row's recipient is a compressed key          v4v_split_recipient_invalid
 //   - allocationBps is a whole number                        v4v_split_bps_not_integer
 //   - validator bps in 0..10000, v4v/lightning in 1..10000   v4v_split_bps_out_of_range
-//   - recipient pubkeys are globally unique across rows      v4v_split_duplicate_recipient
+//   - recipient IDENTITIES are globally unique (by x)        v4v_split_duplicate_recipient
 //   - sum(allocationBps) <= 10000                            v4v_split_total_exceeds_10000
 //
 // A `lightning` row is a CUSTODIAL obligation, not a P2PK payout, and is held to
-// its own shape instead of the recipient rule above:
+// its own shape instead of the payable-recipient rule above:
 //
-//   - it MUST carry a destination and no usable P2PK key     v4v_split_destination_missing
+//   - it MUST carry a destination and the recipient's       v4v_split_destination_missing
+//     x-only identity, and NO compressed P2PK key           v4v_split_recipient_invalid
 //                                                            v4v_split_lightning_key_present
 //   - its destinations are unique across lightning rows      v4v_split_duplicate_destination
 //   - no other role may carry a destination                  v4v_split_destination_unexpected
+//
+// Uniqueness is by X-COORDINATE across ALL rows: a payable row's compressed key
+// and a lightning row's x-only identity are compared with the 02/03 prefix
+// stripped, so one identity cannot occupy both a v4v row and a lightning row.
 //
 // An empty (or absent) split is allowed and means "no split": the auction is a
 // plain seller-only escrow. The seller remainder is derived; it is 0 exactly
@@ -180,15 +189,27 @@ func validateV4VSplit(rows []SplitRow) ([]CommittedSplitRow, error) {
 		destination := strings.TrimSpace(r.Destination)
 		pk := strings.ToLower(strings.TrimSpace(r.RecipientPubkey))
 		if role == roleLightning {
-			// A lightning row is custodial: it names a destination and carries no
-			// usable P2PK key, so its share is never a template output (splitSats
-			// excludes it). Its identity for uniqueness is the destination.
+			// A lightning row is custodial: it names the recipient's x-only
+			// IDENTITY (not a usable P2PK lock key -- the 1454 receipt's
+			// authorship check compares against it) and the destination the
+			// seller owes the share to. Its share is never a template output
+			// (splitSats excludes it).
 			if destination == "" {
 				return nil, fmt.Errorf("v4v_split_destination_missing: row %d is a lightning row and must carry a destination", i)
 			}
 			if isCompressedPub(pk) {
-				return nil, fmt.Errorf("v4v_split_lightning_key_present: row %d is a lightning row and must not carry a P2PK recipient key", i)
+				return nil, fmt.Errorf("v4v_split_lightning_key_present: row %d is a lightning row and must not carry a compressed P2PK recipient key", i)
 			}
+			if !validLowerHex(pk, 32) {
+				return nil, fmt.Errorf("v4v_split_recipient_invalid: row %d lightning recipient identity is not 64 lowercase hex (the x-only identity, no 02/03 prefix)", i)
+			}
+			// Uniqueness is by X-COORDINATE across every row: a lightning
+			// identity is already x-only, and a payable row is compressed, so
+			// strip its prefix before comparing.
+			if seen[pk] {
+				return nil, fmt.Errorf("v4v_split_duplicate_recipient: %s appears in more than one row (a recipient identity is globally unique across rows)", pk)
+			}
+			seen[pk] = true
 			if seenDestination[destination] {
 				return nil, fmt.Errorf("v4v_split_duplicate_destination: %s appears in more than one lightning row (destinations are unique)", destination)
 			}
@@ -200,10 +221,13 @@ func validateV4VSplit(rows []SplitRow) ([]CommittedSplitRow, error) {
 			if !isCompressedPub(pk) {
 				return nil, fmt.Errorf("v4v_split_recipient_invalid: row %d recipient is not a compressed secp256k1 key", i)
 			}
-			if seen[pk] {
-				return nil, fmt.Errorf("v4v_split_duplicate_recipient: %s appears in more than one row (recipient pubkeys are globally unique)", pk)
+			// The identity is the x-coordinate, so a payable row and a lightning
+			// row naming the same identity collide (02/03 is parity, not identity).
+			identity := pk[2:]
+			if seen[identity] {
+				return nil, fmt.Errorf("v4v_split_duplicate_recipient: %s appears in more than one row (a recipient identity is globally unique across rows)", identity)
 			}
-			seen[pk] = true
+			seen[identity] = true
 		}
 		bps, err := parseBps(r.AllocationBps)
 		if err != nil {
@@ -214,7 +238,7 @@ func validateV4VSplit(rows []SplitRow) ([]CommittedSplitRow, error) {
 		}
 		total += bps
 		if role == roleLightning {
-			out = append(out, CommittedSplitRow{Role: role, AllocationBps: bps, Destination: destination})
+			out = append(out, CommittedSplitRow{Role: role, RecipientPubkey: pk, AllocationBps: bps, Destination: destination})
 			continue
 		}
 		out = append(out, CommittedSplitRow{Role: role, RecipientPubkey: pk, AllocationBps: bps})
