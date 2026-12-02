@@ -11,7 +11,7 @@ package main
 // no coordinator dependency.  The public Nostr-era surface (/api/state,
 // /api/bid, /api/tx, /api/events, /api/chat, /api/network, /api/publish, /mint/
 // and /api/admin/) is removed, and no static file is served.  Clients submit
-// events to relays and read facts from relays (kinds 1440-1452).
+// events to relays and read facts from relays (kinds 1440-1451).
 //
 // dev=true keeps the old public routes and the static UI for the repository's
 // own dev UI, the acceptance script and the probes.  It is never a deployed
@@ -168,7 +168,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 
 	// Publish transport health.  The chain's outbound publisher froze for
 	// 1h45m on 2026-11-19 while the chain kept advancing, and nothing outside
-	// the process could see it: the relay just stopped receiving kinds 1443-
+	// the process could see it: the relay just stopped receiving kinds 1445-
 	// 1450.  Each validator now reports, per relay, whether it is connected,
 	// how many attempts failed and the last error; this route aggregates them.
 	mu.HandleFunc("/api/publish", func(w http.ResponseWriter, r *http.Request) {

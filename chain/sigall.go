@@ -361,7 +361,8 @@ func strictTemplateOutput(secret, expectedKey string) error {
 // sigAllOutputRecipient returns a template output's destination key after the
 // same strict parse. The V4V split matcher uses it to compare each settle
 // output against its committed row; it does not relax the shape, so a split
-// output cannot be reached through a form the settle verifier would refuse.
+// output cannot be reached through a form admission or the signing policy
+// would refuse.
 func sigAllOutputRecipient(secret string) (string, error) {
 	return strictTemplateOutputSecret(secret)
 }
@@ -536,8 +537,8 @@ func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params) e
 				return fmt.Errorf("sigall %s outputs sum to %d, not the bid's amount %d", e.name, total, content.Amount)
 			}
 			// (d) settle and (e) refund: every output locked to the one committed
-			// destination through the SAME strict parser the settle verifier and
-			// the signing policy use, never to the committee key; and a REFUND
+			// destination through the SAME strict parser admission and the signing
+			// policy use, never to the committee key; and a REFUND
 			// must not pay a committed V4V split row (refunds stay bidder-only,
 			// spec §6).
 			for index, out := range template.Outputs {

@@ -280,19 +280,21 @@ func TestCloseMarksEveryWinningLegWon(t *testing.T) {
 	}
 }
 
-// 8. A REFUNDED leg is never promoted: close keys on the status, not the
+// 8. An outbid leg is never promoted: close keys on the status, not the
 // bidder, so a bidder's earlier outbid legs stay lost.
-func TestCloseDoesNotPromoteRefundedLegs(t *testing.T) {
+func TestCloseDoesNotPromoteOutbidLegs(t *testing.T) {
 	a, m, id := liveApp(t)
 	alice, bob := newBidder(t), newBidder(t)
 	evA, txA := m.bidTx(t, a, alice, id, 500, "aa")
 	evB, txB := m.bidTx(t, a, bob, id, 520, "bb")
 	mustBid(t, a, txA, 11, tNow+1)
 	mustBid(t, a, txB, 12, tNow+2)
-	// Alice's 500 is outbid and is refunded before she re-enters below the floor
-	// (Bob's 520 demands a 2% raise of ceil(520*2/100) = 11, so the floor is 531).
-	refund := mintMove(t, a, m, evA.ID, "refund", alice.wallet, tNow+3)
-	finalize(t, a, 13, tNow+3, makeSettle(refund))
+	// Alice's 500 is outbid and its refund is due before she re-enters below the
+	// floor (Bob's 520 demands a 2% raise of ceil(520*2/100) = 11, so the floor
+	// is 531).
+	if due := a.st.dueMoves(tNow + 3); len(due) != 1 || due[0].Bid.ID != evA.ID || due[0].Outcome != "refund" {
+		t.Fatalf("the outbid leg must be due for a refund: %+v", due)
+	}
 	evLate, txLate := m.bidTx(t, a, alice, id, 30, "cc")
 	res := finalize(t, a, 14, tNow+4, txLate)
 	if !strings.HasPrefix(res.TxResults[0].Log, "void: bid must add at least 531") {
@@ -301,8 +303,8 @@ func TestCloseDoesNotPromoteRefundedLegs(t *testing.T) {
 	finalize(t, a, 15, tNow+101) // close
 
 	au := a.st.Auctions[id]
-	if a.st.Bids[evA.ID].Status != "lost" || a.st.Bids[evA.ID].Settled != "refund" {
-		t.Fatalf("the refunded leg must stay lost: %+v", a.st.Bids[evA.ID])
+	if a.st.Bids[evA.ID].Status != "lost" {
+		t.Fatalf("the outbid leg must stay lost: %+v", a.st.Bids[evA.ID])
 	}
 	if a.st.Bids[evB.ID].Status != "won" || a.st.Bids[evLate.ID].Status != "void" {
 		t.Fatalf("only the leading leg wins; the void leg stays void: %q/%q",
@@ -315,10 +317,10 @@ func TestCloseDoesNotPromoteRefundedLegs(t *testing.T) {
 
 // --- settlement over every leg --------------------------------------------
 
-// 9. A multi-leg winner settles EVERY leg: one SIG_ALL swap per leg, each into
-// its own committed template, and the paid total is the position. A lost leg
-// never pays, and no leg pays twice.
-func TestMultiLegWinnerSettlesEveryLeg(t *testing.T) {
+// 9. A multi-leg winner makes EVERY won leg due to settle: one SIG_ALL swap per
+// leg, each into its own committed template, and the template amounts sum to
+// the position. A lost leg is never due and the signing policy refuses it.
+func TestMultiLegWinnerEveryWonLegIsDue(t *testing.T) {
 	a, m, id := liveApp(t)
 	alice, bob := newBidder(t), newBidder(t)
 	_, tx1 := m.bidTx(t, a, alice, id, 300, "a1")
@@ -343,46 +345,40 @@ func TestMultiLegWinnerSettlesEveryLeg(t *testing.T) {
 	}
 
 	due := a.st.dueMoves(tNow + 102)
-	var settles int
+	settle := map[string]bool{}
 	for _, mv := range due {
 		if mv.Outcome == "settle" {
-			settles++
+			settle[mv.Bid.ID] = true
 		}
 	}
-	if settles != 2 {
-		t.Fatalf("both won legs must be due to settle, got %d: %+v", settles, due)
+	if len(settle) != 2 || !settle[ev1.ID] || !settle[ev2.ID] {
+		t.Fatalf("both won legs must be due to settle, got %+v", due)
 	}
 
 	var total int64
-	for i, evID := range []string{ev1.ID, ev2.ID} {
-		st := mintMove(t, a, m, evID, "settle", au.SellerWallet, tNow+102)
-		for _, p := range st.Proofs {
-			total += p.Amount
+	for _, evID := range []string{ev1.ID, ev2.ID} {
+		if _, code, err := releasePolicy(a, SignReq{Bid: evID, Outcome: "settle"}); code != 200 {
+			t.Fatalf("won leg %s must be signable: %d %v", evID, code, err)
 		}
-		if r := finalize(t, a, 17+int64(i), tNow+102+int64(i), makeSettle(st)); r.TxResults[0].Code != 0 {
-			t.Fatalf("settle of %s: %s", evID, r.TxResults[0].Log)
+		_, outs, err := a.st.settlementOutputs(a.st.Bids[evID], "settle")
+		if err != nil {
+			t.Fatal(err)
 		}
-		b := a.st.Bids[evID]
-		if b.Settled != "settle" || len(b.Out) == 0 {
-			t.Fatalf("leg %s not settled: %+v", evID, b)
-		}
-		again := mintMove(t, a, m, evID, "settle", au.SellerWallet, tNow+102)
-		if r := finalize(t, a, 20+int64(i), tNow+110, makeSettle(again)); r.TxResults[0].Code == 0 {
-			t.Fatalf("a settle must not apply twice for %s", evID)
+		for _, o := range outs {
+			total += o.Amount
 		}
 	}
 	if total != au.HighAmount {
-		t.Fatalf("Σ settled leg amounts = %d, want the position %d", total, au.HighAmount)
+		t.Fatalf("Σ signed leg amounts = %d, want the position %d", total, au.HighAmount)
 	}
 	// A LOST leg never pays.
-	lost := mintMove(t, a, m, evB.ID, "settle", au.SellerWallet, tNow+103)
-	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: makeSettle(lost)}); ck.Code == 0 {
-		t.Fatal("a lost leg must never settle")
+	if _, code, _ := releasePolicy(a, SignReq{Bid: evB.ID, Outcome: "settle"}); code == 200 {
+		t.Fatal("a lost leg must never be signable")
 	}
-	// Nothing is left to SETTLE; the defeated legs are refundable, not payable.
+	// The defeated legs are refundable, not payable.
 	for _, mv := range a.st.dueMoves(tNow + 120) {
-		if mv.Outcome == "settle" {
-			t.Fatalf("every won leg is settled; still due: %+v", mv)
+		if mv.Outcome == "settle" && mv.Bid.ID == evB.ID {
+			t.Fatalf("a lost leg is settle-due: %+v", mv)
 		}
 	}
 }
@@ -397,14 +393,14 @@ func TestSettleRequiresWonStatus(t *testing.T) {
 	mustBid(t, a, tx1, 11, tNow+1)
 	mustBid(t, a, tx2, 12, tNow+2)
 
-	if _, err := a.st.outcomeDue(a.st.Bids[evLead.ID], "settle", tNow+3, true); err == nil {
+	if _, err := a.st.outcomeDue(a.st.Bids[evLead.ID], "settle"); err == nil {
 		t.Fatal("an open lot's leading bid must not be settle-able")
 	}
-	if _, err := a.st.outcomeDue(a.st.Bids[evOut.ID], "settle", tNow+3, true); err == nil {
+	if _, err := a.st.outcomeDue(a.st.Bids[evOut.ID], "settle"); err == nil {
 		t.Fatal("a leading bid of an open lot must not be settle-able")
 	}
 	finalize(t, a, 13, tNow+101) // close
-	if _, err := a.st.outcomeDue(a.st.Bids[evLead.ID], "settle", tNow+102, true); err == nil {
+	if _, err := a.st.outcomeDue(a.st.Bids[evLead.ID], "settle"); err == nil {
 		t.Fatal("an outbid leg must not settle after close")
 	}
 	if _, code, _ := releasePolicy(a, SignReq{Bid: evLead.ID, Outcome: "settle"}); code == 200 {
@@ -419,7 +415,7 @@ func TestSettleRequiresWonStatus(t *testing.T) {
 	if a.st.Bids[evVoid.ID].Status != "void" {
 		t.Fatalf("setup: the bid must be void, got %q", a.st.Bids[evVoid.ID].Status)
 	}
-	if _, err := a.st.outcomeDue(a.st.Bids[evVoid.ID], "settle", tNow+104, true); err == nil {
+	if _, err := a.st.outcomeDue(a.st.Bids[evVoid.ID], "settle"); err == nil {
 		t.Fatal("a void leg must not settle")
 	}
 	if _, code, err := releasePolicy(a, SignReq{Bid: evVoid.ID, Outcome: "refund"}); code != 200 {
@@ -427,42 +423,12 @@ func TestSettleRequiresWonStatus(t *testing.T) {
 	}
 }
 
-// 11. Partial settlement is a visible state: one leg paid, the other still due,
-// and the lot's paid total is a strict fraction of the position.
-func TestPartialChainSettlementIsVisible(t *testing.T) {
-	a, m, id := liveApp(t)
-	alice := newBidder(t)
-	ev1, tx1 := m.bidTx(t, a, alice, id, 300, "aa")
-	ev2, tx2 := m.bidTx(t, a, alice, id, 200, "bb")
-	mustBid(t, a, tx1, 11, tNow+1)
-	mustBid(t, a, tx2, 12, tNow+2)
-	finalize(t, a, 13, tNow+101) // close
-
-	out := tNow + 102
-	if r := finalize(t, a, 14, out, makeSettle(mintMove(t, a, m, ev1.ID, "settle", a.st.Auctions[id].SellerWallet, out))); r.TxResults[0].Code != 0 {
-		t.Fatalf("leg 1: %s", r.TxResults[0].Log)
-	}
-	due := a.st.dueMoves(out + 1)
-	if len(due) != 1 || due[0].Bid.ID != ev2.ID || due[0].Outcome != "settle" {
-		t.Fatalf("leg 2 must still be due: %+v", due)
-	}
-	var paid int64
-	for _, bid := range a.st.Auctions[id].Bids {
-		if b := a.st.Bids[bid]; b.Settled == "settle" {
-			paid += b.Amount
-		}
-	}
-	if paid != 300 || a.st.Auctions[id].HighAmount != 500 {
-		t.Fatalf("paid %d of %d, want 300 of 500", paid, a.st.Auctions[id].HighAmount)
-	}
-}
-
 // --- V4V per leg ----------------------------------------------------------
 
-// 12. With a committed split, each leg's settle pays the split of ITS OWN
-// amount; the seller takes each leg's remainder; the line items sum to the
+// 12. With a committed split, each leg's settle template pays the split of ITS
+// OWN amount; the seller takes each leg's remainder; the line items sum to the
 // position; and a delta the split cannot represent is REFUSED at admission.
-func TestV4VMultiLegSettlementSumsToPosition(t *testing.T) {
+func TestV4VMultiLegSigningOutputsSumToPosition(t *testing.T) {
 	rows := []SplitRow{splitRow("v4v", realPub(t, 31), 2500)} // 25% to one recipient
 	a, m, id, _ := v4vCreateApp(t, rows)
 	recipient := a.st.Auctions[id].V4VSplit[0].RecipientPubkey
@@ -488,25 +454,25 @@ func TestV4VMultiLegSettlementSumsToPosition(t *testing.T) {
 	}
 
 	var paid, toRecipient int64
-	for i, evID := range []string{ev1.ID, ev2.ID} {
-		st := mintMove(t, a, m, evID, "settle", a.st.Auctions[id].SellerWallet, tNow+102)
-		if r := finalize(t, a, 14+int64(i), tNow+102, makeSettle(st)); r.TxResults[0].Code != 0 {
-			t.Fatalf("settle of leg %d: %s", i+1, r.TxResults[0].Log)
+	for _, evID := range []string{ev1.ID, ev2.ID} {
+		tpl, outs, err := a.st.settlementOutputs(a.st.Bids[evID], "settle")
+		if err != nil {
+			t.Fatalf("the winning leg must yield signing outputs: %v", err)
 		}
-		for _, p := range st.Proofs {
-			paid += p.Amount
-			if recipientMatchesForTest(p, recipient) {
-				toRecipient += p.Amount
+		for i, o := range outs {
+			paid += o.Amount
+			if strictTemplateOutput(tpl.Outputs[i].Secret, recipient) == nil {
+				toRecipient += o.Amount
 			}
 		}
 	}
 	if paid != 500 {
-		t.Fatalf("Σ settled line items = %d, want the position 500", paid)
+		t.Fatalf("Σ signed line items = %d, want the position 500", paid)
 	}
 	// floor(300*2500/10000) + floor(200*2500/10000) = 75 + 50 = 125, which is
 	// floor(500*2500/10000): the per-leg rounding costs nothing here.
 	if toRecipient != 125 {
-		t.Fatalf("the recipient received %d, want 75+50=125", toRecipient)
+		t.Fatalf("the recipient receives %d, want 75+50=125", toRecipient)
 	}
 
 	// A delta below the split's representability floor is REFUSED AT ADMISSION
@@ -523,18 +489,6 @@ func TestV4VMultiLegSettlementSumsToPosition(t *testing.T) {
 	if !strings.Contains(err.Error(), "rounds to 0 sats") {
 		t.Fatalf("refusal must name the representability rule, got %v", err)
 	}
-}
-
-// recipientMatchesForTest reports whether a proof's secret is P2PK-locked to
-// key, so a test can attribute a settled line item.
-func recipientMatchesForTest(pr Proof, key string) bool {
-	l, err := parseP2PK(pr.Secret)
-	if err != nil {
-		return false
-	}
-	rx, err1 := xOnlyOf(l.Data)
-	kx, err2 := xOnlyOf(key)
-	return err1 == nil && err2 == nil && rx == kx
 }
 
 // --- the invariant --------------------------------------------------------

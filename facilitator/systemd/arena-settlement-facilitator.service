@@ -26,6 +26,9 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=%S/arena-settlement-facilitator
+# Runtime output lives in the user state dir, never inside a checkout.
+StandardOutput=append:%S/arena-settlement-facilitator/facilitator.log
+StandardError=append:%S/arena-settlement-facilitator/facilitator.log
 
 [Install]
 WantedBy=default.target

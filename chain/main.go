@@ -416,16 +416,6 @@ type txPublisher interface {
 // relay publish on its own is never ok.  With no acceptor, a terminal rejection
 // is a 400 and anything else (all transports down, nodes catching up) is a 503.
 func submitTx(ctx context.Context, client *http.Client, validators []validatorRPC, event Event, tx []byte, publisher txPublisher) (int, map[string]any) {
-	// A settlement carrier is not a chain event: its content IS the settleTx
-	// payload.  Convert it here so the direct /api/tx path and the relay ingest
-	// both submit the same bytes decodeTx/parseSettle already accepts.
-	if event.Kind == KindSettlementCarrier {
-		st, err := parseSettlementCarrier(event.Content)
-		if err != nil {
-			return http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}
-		}
-		tx = makeSettle(st)
-	}
 	hash := txHash(tx)
 
 	// The relay is transport and discovery: every validator's observer picks the

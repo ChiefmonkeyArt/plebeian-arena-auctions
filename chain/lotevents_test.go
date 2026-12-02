@@ -4,9 +4,9 @@ package main
 // contract's content and tag shape, the build/parse refusals by name, and the
 // publisher's anchor discipline, dedupe and retry behaviour.
 //
-// The receipt family's tests are the template (receipt_test.go): a real
-// SignEvent under a real key, a roster for the membership check, and mutated
-// re-signed copies for every refusal -- never a fake signature.
+// The verdict tests are the template (verdict_test.go): a real SignEvent under
+// a real key, a roster for the membership check, and mutated re-signed copies
+// for every refusal -- never a fake signature.
 
 import (
 	"context"

@@ -29,8 +29,9 @@ enforces it. Each bid carries a locktime derived from **the end the bid itself e
 plus a settlement safety window. Lots may run forever under anti-snipe, and locks may be
 arbitrarily long. An outbid bidder is refunded by the **instant path** (its own pre-signed
 refund, co-signed by the committee); if that never happens, the **last-resort path** opens
-at locktime and the bidder reclaims alone. The validators' settler is an **executor, not an
-author**: it can submit a pre-signed outcome and nothing else.
+at locktime and the bidder reclaims alone. The elected coordinator validator signs the
+committed outcome (kind 1451); an executor performs the mint swap and carries the signature
+to the mint. The chain holds **no settlement end-state** and **cannot verify the swap**.
 
 ---
 
@@ -92,7 +93,10 @@ refused by any current mint. `cashu-ts` 5.0.0-rc.4 exposes both
   anywhere**, and the chain cannot prevent it because the spend happens at the mint. There is
   **no fund-loss victim** (the seller never had custody), the templates are **public** so a
   seller can verify the committed destinations before shipping, and a diversion is
-  **detectable and attributable** against the chain's own record. Not preventable; provable.
+  **detectable from those public templates and the mint's own record**. The chain does not
+  verify the swap (it has no mint client) and records no settlement, so an executor that
+  withholds is indistinguishable from one that never swapped. Not preventable by the chain;
+  provable from what the bidder signed.
 
 ### 1.4 Refusals, by name
 
@@ -198,32 +202,47 @@ unreachable, the settler is broken, or the lot never resolves.
 
 ## 5. Settlement
 
-**The settler is an executor, not an author.** He keeps a settler loop, but its authority is
-reduced:
+**The chain signs; an executor moves the money.** The chain holds no mint client and no
+settlement record.
 
-- It may **submit a pre-signed outcome template** (settle or refund) and record the result.
-- It may **not build outputs, choose a destination, or re-lock.** Under the 2-of-2 the outputs
-  are already fixed by the bidder's signature, so `settler.build()` — which constructs outputs
-  in his design — has no role.
-- It holds no key. It collects one FROST co-signature per move and performs the mint swap.
+- When a block makes a committed outcome due, the elected coordinator (the smallest roster
+  pubkey) runs a FROST round over the bidder's committed outcome-template digest and
+  publishes the committee signature as **kind 1451**. The signature covers exactly the
+  committed escrow inputs and the template's outputs, which are re-derived from committed
+  state — never supplied by a caller.
+- An **executor** — the facilitator service, or the recipient's own wallet — posts the swap
+  to the mint with that committee signature plus the bidder's pre-signed half, then unblinds
+  the answer. The mint accepts only the two spends the bidder pre-signed.
+- The chain does **not** ingest the result (there is no kind-1452 carrier) and publishes
+  **no** receipt (kinds 1443/1444 are retired). A settle transaction is not a chain fact.
+- **What the chain cannot do: verify the swap.** There is no mint call and no `SPENT?`
+  check. A malicious executor **cannot forge outputs** — the committee signs only the
+  bidder's committed template — but it **can withhold**, and the chain cannot distinguish
+  "the swap happened" from "the swap never happened". Any claim that the chain verifies
+  settlement is false.
+- **Completion is tracked at the executor.** The chain keeps only the coordinator's
+  in-memory `signed` set for idempotency; a restart may re-sign a still-due move until
+  `settleWindowSec` (7 days), which is harmless — the signature is idempotent and readers
+  dedupe by digest. Do not reintroduce a chain field for completion.
 
-**Push is primary, and there is no pull path for refunds.** The settler pushes refunds and
+**Push is primary, and there is no pull path for refunds.** The executor pushes refunds and
 payouts so that nobody has to be online. His `/api/release` pull release — the manual request
 for a co-signature — is **deleted**: under the 2-of-2 the bidder's half is already pre-signed,
 and the committee's half is collected automatically off committed blocks, so there is nothing
-to request. **Neither changes who can move funds.**
+to request. Executors cannot build outputs, choose a destination, or re-lock: the bidder's
+pre-signature fixed all of that. **Neither changes who can move funds.**
 
-**Consequence of deleting it, accepted:** a settler that is down at close **loses the sale**
-rather than being rescued by a page. The winner reclaims via the last-resort path (§4b) and
-the parties re-arrange. Money is never at risk, and no escrow is stuck.
+**Consequence of deleting it, accepted:** an executor that is down at close **loses the
+sale** rather than being rescued by a page. The winner reclaims via the last-resort path
+(§4b) and the parties re-arrange. Money is never at risk, and no escrow is stuck.
 
 **Timing.** One FROST round plus one mint swap after the trigger. This must stay comfortably
 inside `settlement_safety` (§2.1).
 
-**Failure.** If the settler never lands the settle, the winner's locktime expires and the
+**Failure.** If the executor never lands the swap, the winner's locktime expires and the
 bidder reclaims via path (b). The sale is lost; **no money is lost, no escrow is stuck, and
-there is no double claim** — the mint enforces single spend and the settler's `spent()` check
-refuses cleanly.
+there is no double claim** — the mint enforces single spend, and a second swap of the same
+escrow is refused as already spent.
 
 ---
 
@@ -255,11 +274,18 @@ ephemeral event with no matching live subscription and does not buffer it.
 | create / root | **1440** |
 | bid | **1441** |
 | chat | **1442** — his; ours uses it for nothing |
-| refund | **1443** |
-| settle | **1444** |
 | outcome / verdict | **1445** |
 | funding abort | **1446** |
 | state commitment | **1447** |
+| params | **1448** |
+| lot / bid-admit / create-admit | **1449** |
+| refusal | **1450** |
+| committee signature | **1451** |
+| state pulse (ephemeral) | **21447** |
+
+Kinds **1443** (refund receipt), **1444** (settle receipt) and **1452** (settlement carrier)
+are **retired**: the chain publishes no receipts and ingests no carrier (ADR 0012). The
+numbers are not reused.
 
 One exported map per implementation; no scattered literals.
 
@@ -341,15 +367,18 @@ Nothing here is replaced by new machinery; the design is smaller than his.
 ## 12. Chain format
 
 Adding `outcome_templates` to `Bid`, and the `mode` / `window_sec` / split fields to `Auction`,
-changes committed state shape. **Bump the chain format to 6 and wipe.** There is no migration:
-under the standing rule a shape change is a wipe, and nothing committed is worth preserving.
+changed committed state shape and bumped the chain format to **6**. Removing the settlement
+end-state fields (`settled`, `out`, `settledHeight`, `settledAt`) from `Bid` is another shape
+change: **bump the chain format to 7 and wipe.** There is no migration: under the standing
+rule a shape change is a wipe, and nothing committed is worth preserving (ADR 0012).
 
 ---
 
 ## 13. Accepted residual risks
 
-1. **Bidder + committee collusion** can send an escrow anywhere. No fund-loss victim; provable
-   against the chain's record. (§1.3)
+1. **Bidder + committee collusion** can send an escrow anywhere. No fund-loss victim;
+   provable from the public pre-signed templates. The chain cannot verify the swap and
+   records none. (§1.3)
 2. **Settlement slower than `settlement_safety`** loses the sale: the winner reclaims, the
    seller is unpaid, and the parties re-arrange. Money is safe and nothing is stuck. (§5)
 3. **A Byzantine majority can authorise a successor key.** Inherent; not engineered away.

@@ -8,3 +8,9 @@ dist-release/
 frost/target/
 chain/arenachain
 chain/arena
+facilitator.log
+facilitator-state.json
+facilitator-ALERT
+facilitator.config.json
+web/dist.pre-*/
+web/dist.prev-*/

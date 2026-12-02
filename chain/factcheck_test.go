@@ -3,7 +3,7 @@ package main
 // Tests for the shared fact gate (factcheck.go, handover §6.3/§6.5).
 //
 // Every fact a validator publishes -- verdict, lot, bid-admission,
-// create-admission, refusal, params, commitment, pulse and receipt -- is signed
+// create-admission, refusal, params, commitment and pulse -- is signed
 // under the validator's OWN key from Params.Validators and anchored to a
 // committed height.  These tests build a REAL signed event with the repo's own
 // builders and assert the two gates on every one of them:
@@ -142,23 +142,6 @@ func factCases(height int64, blockHash string) []factCase {
 			},
 			parse:   parseErr(ParseStatePulse),
 			wantErr: ErrPulseNotInRoster,
-		},
-		{
-			name: "receipt",
-			build: func(t *testing.T, sk *btcec.PrivateKey, h int64, bh string) *Event {
-				rc := ReceiptContent{
-					AuctionID: auctionID, BidID: hx(1), Outcome: "refund",
-					Height: h, BlockHash: bh, SettledAt: tNow, ParamsVersion: paramsVersion(Params{MintURL: testMintAddr}),
-					Out: []ReceiptOut{{Recipient: hx(7), Amount: 1, ID: "00", Secret: "s", C: "02" + hx(8), DLEQ: nil}},
-				}
-				ev, err := BuildRefundEvent(sk, rc, tNow)
-				if err != nil {
-					t.Fatalf("BuildRefundEvent: %v", err)
-				}
-				return ev
-			},
-			parse:   parseErr(ParseRefundEvent),
-			wantErr: ErrReceiptNotInRoster,
 		},
 	}
 }

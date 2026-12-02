@@ -9,6 +9,12 @@ Status: accepted (approved by the owner 2026-11-12; shipped in v0.5.0, chain for
 > outcome templates at bid time and the settler executes them. The two auction
 > modes and push settlement stand. The sections below are kept as history; do not
 > follow them where they conflict with `docs/PROTOCOL.md`.
+>
+> **Superseded in part (2026-12-01, ADR 0012):** the **settlement record** is gone.
+> The chain emits the committee signature (kind 1451) and holds no settlement
+> end-state; it does not ingest the kind-1452 carrier and publishes no kind-1443/1444
+> receipt. The two auction modes and push settlement still stand; the sections below
+> describing `settled` fields and an on-chain settle transaction are history.
 
 ## Context
 

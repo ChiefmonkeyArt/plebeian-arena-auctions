@@ -14,5 +14,5 @@
   "requestTimeoutMs": 15000,
   "heartbeatIntervalMs": 60000,
   "unsettledAlertAfterSec": 300,
-  "stateFile": ""
+  "stateFile": "$XDG_STATE_HOME/arena-settlement-facilitator/state.json"
 }

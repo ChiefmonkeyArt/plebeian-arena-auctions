@@ -170,26 +170,15 @@ type Bid struct {
 	// the chain verifies the only two spends the escrow may ever make. A
 	// template that re-locks to the committee key is forbidden (spec §4).
 	OutcomeTemplates *sigAllOutcomeTemplates `json:"outcome_templates,omitempty"`
-	// Push settlement (ADR 0009): the validators moved the escrow themselves.
-	Settled string  `json:"settled,omitempty"` // refund | settle: the committed outcome template applied (parseSettle's bound)
-	Out     []Proof `json:"out,omitempty"`     // that ecash, P2PK-locked to the recipient
-	// The WHEN of the settle (A1b): the committed height the settle tx landed at
-	// and that block's time.  omitempty is MANDATORY, not style: snapshot.go's
-	// load path refuses any state whose canonical encoding does not re-encode
-	// byte-identically, so a field without it would make every existing
-	// data/app-state/*.json unreadable and stop the live root restarting.  Both
-	// zero on every bid that has not settled, so an old snapshot loads as-is.
-	SettledHeight int64 `json:"settledHeight,omitempty"` // the committed height the settle tx landed at
-	SettledAt     int64 `json:"settledAt,omitempty"`     // that block's time (unix seconds)
 	// The per-bid lot state (kind 1449): the end THIS bid committed by
 	// extending the lot and the lot's extension count right after that move.
 	// Both are needed because a later bid moves au.EndAt again, so the current
 	// EndAt cannot say what an earlier bid established.  omitempty is
-	// MANDATORY for the same reason as the settle when above: snapshot.go's
-	// load path refuses a state whose canonical encoding does not re-encode
-	// byte-identically, so a field without it would make every existing
-	// data/app-state/*.json unreadable.  Both are zero on every bid that did
-	// not extend, so an old snapshot loads as-is.
+	// MANDATORY here, not style: snapshot.go's load path refuses a state whose
+	// canonical encoding does not re-encode byte-identically, so a field
+	// without it would make every existing data/app-state/*.json unreadable.
+	// Both are zero on every bid that did not extend, so an old snapshot loads
+	// as-is.
 	EstablishedEnd   int64 `json:"establishedEnd,omitempty"`   // the end this bid committed by extending the lot
 	ExtensionOrdinal int   `json:"extensionOrdinal,omitempty"` // the lot's extension count after this bid's move (1 for the first)
 }
@@ -1136,14 +1125,6 @@ func (a *App) CheckTx(_ context.Context, req *abci.CheckTxRequest) (*abci.CheckT
 	if c, ok := parseClose(req.Tx); ok {
 		return a.checkClose(c, time.Now().Unix()), nil
 	}
-	if st, ok := parseSettle(req.Tx); ok {
-		a.mu.RLock()
-		defer a.mu.RUnlock()
-		if _, err := a.st.verifySettle(st, a.st.Time); err != nil {
-			return &abci.CheckTxResponse{Code: 4, Log: err.Error()}, nil
-		}
-		return &abci.CheckTxResponse{Code: 0}, nil
-	}
 	ev, err := decodeTx(req.Tx)
 	if err != nil {
 		return &abci.CheckTxResponse{Code: 1, Log: err.Error()}, nil
@@ -1247,19 +1228,6 @@ func (a *App) FinalizeBlock(_ context.Context, req *abci.FinalizeBlockRequest) (
 		if _, ok := parseClose(tx); ok {
 			// closeDue above already did the work; the tx only made the block
 			res[i] = &abci.ExecTxResult{Code: 0}
-			continue
-		}
-		if st, ok := parseSettle(tx); ok {
-			v, err := s.verifySettle(st, now)
-			if err != nil {
-				// not a rejection a user caused: just not recorded
-				res[i] = &abci.ExecTxResult{Code: 4, Log: err.Error()}
-				continue
-			}
-			s.applySettle(st, v)
-			s.TxCount++
-			res[i] = &abci.ExecTxResult{Code: 0}
-			lines = append(lines, ledgerLine{Height: req.Height, Time: now, Event: st.Bid, Result: "settled", Reason: st.Outcome, Tx: json.RawMessage(tx[len(settlePrefix):])})
 			continue
 		}
 		ev, err := decodeTx(tx)

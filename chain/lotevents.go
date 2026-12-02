@@ -14,8 +14,8 @@ package main
 // all are signed under a validator's OWN key, so one kind stays one anchor
 // discipline while the schema tells a reader which fact it is looking at.
 //
-// THE RECEIPT FAMILY IS THE TEMPLATE (verdict.go, "BuildRefundEvent" /
-// "parseReceiptEvent").  Both kinds here are STORED, regular kinds signed under
+// THE VERDICT FAMILY IS THE TEMPLATE (verdict.go, "BuildVerdictEvent" /
+// "ParseVerdict").  Both kinds here are STORED, regular kinds signed under
 // the validator's OWN key, carrying a MANDATORY anchor (height + that block's
 // hash) in the tags AND in the content, cross-checked by the parser so a relay
 // that re-framed one cannot hide the other.  Each fault is refused by name, so
@@ -68,7 +68,7 @@ const (
 	RefusedSchema = "arena.refused.v1"
 )
 
-// Named refusals, in the receipt style: a client ignores an unanchored event;
+// Named refusals, in the verdict style: a client ignores an unanchored event;
 // naming the refusal lets a test assert exactly which rule fired.
 var (
 	ErrLotKind         = errors.New("not_a_lot_event")
@@ -168,7 +168,7 @@ func (c *RefusedContent) check() error {
 // BuildLotEvent builds a signed kind-1449 lot event.  The anchor is MANDATORY
 // and the schema is fixed here, so a lot event can never be built with another
 // schema or without its block.  It is signed under sk -- the validator's OWN
-// key, never a shared publisher key, exactly like a verdict or a receipt.
+// key, never a shared publisher key, exactly like a verdict.
 func BuildLotEvent(sk *btcec.PrivateKey, c LotContent, at int64) (*Event, error) {
 	c.Schema = LotSchema
 	if err := c.check(); err != nil {

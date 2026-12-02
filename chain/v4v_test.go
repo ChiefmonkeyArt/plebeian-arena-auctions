@@ -206,7 +206,7 @@ func TestV4VSplitEditRefusedByName(t *testing.T) {
 
 // mkOut builds one plain P2PK output locked to recipient with a fresh blinding
 // factor. The secret must be a canonical plain P2PK lock with just a sigflag
-// tag, which is what recipientMatches accepts as a settled destination.
+// tag, which is what strictTemplateOutput accepts as a settled destination.
 func mkOut(recipient string, amount int64, idx int, keyset, tag string) sigAllTemplateOutput {
 	return sigAllTemplateOutput{
 		Amount: amount, ID: keyset,
@@ -486,11 +486,11 @@ func TestV4VNoSplitBidStillWorks(t *testing.T) {
 	}
 }
 
-// verifySettle is split-aware: with a committed split, output i must be locked
-// to the committed row i's recipient, not the seller. We tamper the committed
-// template (post-admission) so an output pays the seller where a v4v row belongs
-// and prove verifySettle refuses it per row.
-func TestV4VSettleTxDestinationIsPerRow(t *testing.T) {
+// settlementOutputs is split-aware: with a committed split, output i must be
+// locked to the committed row i's recipient, not the seller. We tamper the
+// committed template (post-admission) so an output pays the seller where a v4v
+// row belongs and prove the signing policy refuses to produce outputs for it.
+func TestV4VSettleTemplateDestinationIsPerRow(t *testing.T) {
 	rows := []SplitRow{splitRow("v4v", realPub(t, 21), 5000)}
 	a, m, id, au := v4vCreateApp(t, rows)
 	a.st.Params.Keys["100"] = hex.EncodeToString(m.A.SerializeCompressed())
@@ -502,38 +502,10 @@ func TestV4VSettleTxDestinationIsPerRow(t *testing.T) {
 	au.Status, au.Winner = "closed", ev.ID
 	a.st.Bids[ev.ID].Status = "won"
 
-	// Tamper row 0 (a v4v row) so the committed template pays the SELLER, and
-	// build each outcome proof with the template's own blinding factor so the
-	// proof blinds to the (tampered) template output and reaches the destination
-	// check rather than failing earlier on the blind comparison.
+	// Tamper row 0 (a v4v row) so the committed template pays the SELLER.
 	tpl := &a.st.Bids[ev.ID].OutcomeTemplates.Settle
 	tpl.Outputs[0].Secret = p2pkOut(au.SellerWallet, fmt.Sprintf("%064x", 0x9001))
-	sig := hex.EncodeToString(make([]byte, 64))
-
-	var proofs []Proof
-	for _, o := range tpl.Outputs {
-		Y, err := hashToCurve([]byte(o.Secret))
-		if err != nil {
-			t.Fatal(err)
-		}
-		r, err := parseScalar(o.R)
-		if err != nil {
-			t.Fatal(err)
-		}
-		C := mul(&m.k, Y)
-		Cb := add(C, mul(r, m.A))
-		Bb := add(Y, mulG(r))
-		var p btcec.ModNScalar
-		p.SetByteSlice(randBytes(t))
-		e32 := hashE(mulG(&p), mul(&p, Bb), m.A, Cb)
-		var e, s btcec.ModNScalar
-		e.SetBytes(&e32)
-		s.Mul2(&e, &m.k).Add(&p)
-		proofs = append(proofs, Proof{ID: m.id, Amount: o.Amount, Secret: o.Secret,
-			C:    hex.EncodeToString(C.SerializeCompressed()),
-			DLEQ: &DLEQ{E: scalarHex(&e), S: scalarHex(&s), R: o.R}})
-	}
-	if _, err := a.st.verifySettle(&settleTx{Bid: ev.ID, Outcome: "settle", Proofs: proofs, Sig: sig}, tNow); err == nil || !strings.Contains(err.Error(), "not locked to the committed destination") {
-		t.Fatalf("a split settle that pays the seller where a v4v row belongs must be refused by the destination check, got %v", err)
+	if _, _, err := a.st.settlementOutputs(a.st.Bids[ev.ID], "settle"); err == nil || !strings.Contains(err.Error(), "not locked to the committed destination") {
+		t.Fatalf("a split template that pays the seller where a v4v row belongs must be refused by the destination check, got %v", err)
 	}
 }

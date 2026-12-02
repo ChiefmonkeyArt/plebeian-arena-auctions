@@ -81,12 +81,16 @@ func nodeConfig(home string, i int, peers string) *cfg.Config {
 // amounts, Nutshell 0.21 keysets). "arena init -if-needed" wipes on mismatch.
 // v0.4.0: "4" (hash excludes height/time, void bids, PBTS, close txs).
 // v0.5.0: "5" (two auction modes, push settlement, settle txs).
-// v0.5.3 (this change): "6". Two shape changes at once, so this is a WIPE:
+// v0.5.3: "6". Two shape changes at once, so this is a WIPE:
 // there is no migration, and old-shape locks or template-less bids are refused
 // outright. (a) 2-of-2 SIG_ALL escrow with pre-signed outcome templates on the
 // bid and the check-order-correct single locktime rule; (b) Params carries the
 // verdict-publish validator roster (spec §9, §12).
-const chainFormat = "6"
+// v0.6.0 (this change): "7". The settlement end-state fields are removed from
+// Bid (settled, out, settledHeight, settledAt): the chain emits the committee
+// signature and holds no settlement record (ADR 0012). A shape change, so this
+// is another WIPE under the standing rule (spec §12): no migration.
+const chainFormat = "7"
 
 // archiveOldLedgers keeps each validator's tx ledger from a chain that is
 // about to be wiped, as run/chain-archive/<format>-<unix>/vN-ledger.jsonl.
@@ -528,7 +532,7 @@ func releasePolicy(app *App, req SignReq) (h [32]byte, code int, err error) {
 			err = errors.New("unknown bid")
 			return
 		}
-		if _, err = s.outcomeDue(bid, req.Outcome, time.Now().Unix(), true); err != nil {
+		if _, err = s.outcomeDue(bid, req.Outcome); err != nil {
 			return
 		}
 		_, outs, e := s.settlementOutputs(bid, req.Outcome)
@@ -834,14 +838,6 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 	now := time.Now().Unix()
 	for _, move := range st.dueMoves(now) {
 		key := move.Bid.ID + "|" + move.Outcome
-		if move.Bid.Settled != "" {
-			// The escrow moved: the key is dead. Drop it so a validator running
-			// for months does not accumulate one entry per settlement.
-			delete(state.signed, key)
-			delete(state.fails, key)
-			delete(state.next, key)
-			continue
-		}
 		if state.signed[key] {
 			continue
 		}

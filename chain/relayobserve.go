@@ -38,11 +38,10 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 )
 
-// RelayKinds are the kinds the ingest transports: auction create and bid, plus
-// the settlement carrier (1452).  The carrier is a courier-agnostic settle tx
-// whose authority is its committee signature; an invalid one is refused at
-// admission, so reopening the ingest to it is not a public write path.
-var RelayKinds = []int{KindCreate, KindBid, KindSettlementCarrier}
+// RelayKinds are the kinds the ingest transports: auction create and bid.  The
+// chain does not ingest a settlement carrier (kind 1452); an executor performs
+// the swap and carries the committee signature, not a chain fact.
+var RelayKinds = []int{KindCreate, KindBid}
 
 // IsRelayKind reports whether kind is one this ingest transports.
 func IsRelayKind(kind int) bool {

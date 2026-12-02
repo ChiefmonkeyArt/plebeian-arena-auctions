@@ -4,7 +4,7 @@ package main
 // fact a validator publishes under its OWN key from Params.Validators
 // (handover §6.3, §6.5).
 //
-// WHY IT IS SHARED.  The kinds 1443-1450 and 21447 are all "facts": an event
+// WHY IT IS SHARED.  The kinds 1445-1451 and 21447 are all "facts": an event
 // signed by one validator, anchored to the committed height it refers to.  Each
 // parser used to repeat the same three lines of roster membership, and the
 // anchor was never bound to anything -- a reader could not tell a fact about

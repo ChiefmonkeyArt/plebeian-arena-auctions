@@ -104,8 +104,9 @@ func TestStrictTemplateOutputHonestWalletShape(t *testing.T) {
 	}
 }
 
-// Every shape the mint could read differently is refused by name at all three
-// layers: consensus admission, settle verification and the signing policy.
+// Every shape the mint could read differently is refused by name at every
+// remaining layer: consensus admission, the destination predicate and the
+// signing policy.
 func TestStrictTemplateOutputRefusedEverywhere(t *testing.T) {
 	nonce := strings.Repeat("ef", 31)
 	type strictCase struct {
@@ -242,14 +243,14 @@ func TestStrictTemplateOutputRefusedEverywhere(t *testing.T) {
 				t.Fatalf("admission: want refusal naming %q, got %v", tc.admitSubstr, admitErr)
 			}
 
-			// The settle verifier reads the same secret through the same parser.
+			// The destination predicate reads the same secret through the same parser.
 			secret := crafted(0)
-			accepted := a.st.recipientMatches(secret, au.SellerWallet)
+			accepted := strictTemplateOutput(secret, au.SellerWallet) == nil
 			if tc.admitSubstr != "" && accepted {
-				t.Fatal("settle verifier accepted a secret admission refuses")
+				t.Fatal("destination check accepted a secret admission refuses")
 			}
 			if tc.admitSubstr == "" && !accepted {
-				t.Fatal("settle verifier refused the honest wallet shape")
+				t.Fatal("destination check refused the honest wallet shape")
 			}
 
 			// The signing policy must not sign what admission refuses.
@@ -348,8 +349,8 @@ func TestSigAllAdmissionRefusesAuditExtraPubkeyProbe(t *testing.T) {
 	if !strings.Contains(admitErr.Error(), "must not name additional pubkeys") {
 		t.Fatalf("admission refused for the wrong reason: %v", admitErr)
 	}
-	if a.st.recipientMatches(secret, au.SellerWallet) {
-		t.Fatal("settle verifier accepted the extra-pubkey settle output")
+	if strictTemplateOutput(secret, au.SellerWallet) == nil {
+		t.Fatal("destination check accepted the extra-pubkey settle output")
 	}
 	bidID := insertCraftedSettle(t, a, id, secret, 128)
 	if _, code, _ := releasePolicy(a, SignReq{Bid: bidID, Outcome: "settle"}); code == 200 {

@@ -1,14 +1,14 @@
 package main
 
 // The publish driver.  It reads the validator's COMMITTED snapshot and writes
-// eight event classes back to the relay:
+// seven event classes back to the relay:
 //
 //   - a state pulse (kind 21447, EPHEMERAL) on EVERY pass, so a live subscriber
 //     can place the chain's clock even while nothing happens.  A pulse the
 //     relay drops for having no listener is a non-event (owner ruling, handover
 //     §8.1): it is not retried, not logged as an error and gates nothing;
-//   - a state commitment (kind 1447, STORED) whenever a claim (a verdict or a
-//     receipt) is published, on the first pass, whenever the committed HEIGHT
+//   - a state commitment (kind 1447, STORED) whenever a claim (a verdict) is
+//     published, on the first pass, whenever the committed HEIGHT
 //     MOVES, and on the StateCommitMaxInterval heartbeat when the chain is
 //     otherwise idle -- so the committed clock can never go stale by more than
 //     that wall-clock gap (handover §1).  This is the anchor that proves a chain
@@ -17,9 +17,6 @@ package main
 //     Publisher.every block cadence, anchored to the SAME (height, app_hash) as
 //     the commitment published in the same pass (handover §4);
 //   - a verdict (kind 1445) for each auction the chain has CLOSED;
-//   - a receipt (kind 1443 refund / 1444 settle, STORED) for each escrow the
-//     chain has MOVED, anchored to the SETTLE's committed height and time -- the
-//     money fact a relay-only client needs to claim the minted ecash;
 //   - the lot's committed END (kind 1449, STORED) for each bid that extended a
 //     lot, anchored at THAT bid's height, and once for each closed lot, anchored
 //     at ClosedH -- so a late reader learns where the lot ended;
@@ -70,7 +67,7 @@ import (
 // ordering on it: every verdict record carries the committed height it acted
 // at, so "published after commit" is checkable rather than merely claimed.
 type PublishRecord struct {
-	Op              string // "state_commitment" | "state_pulse" | "params" | "verdict" | "receipt" | "lot" | "bid_admit" | "create_admit" | "refusal" | "refused"
+	Op              string // "state_commitment" | "state_pulse" | "params" | "verdict" | "lot" | "bid_admit" | "create_admit" | "refusal" | "refused" | "committee_signature"
 	CommittedHeight int64  // the app's committed height when Step ran
 	Height          int64  // the anchor height on the event
 	Hash            string // the anchor hash on the event
@@ -124,7 +121,6 @@ type Publisher struct {
 
 	mu               sync.Mutex
 	published        map[string]bool // auction id -> a verdict has been published
-	receipted        map[string]bool // bidID + "|" + outcome -> a receipt has been published (or can never be)
 	lots             map[string]bool // auctionID + "|" + end_time -> a lot event has been published
 	admits           map[string]bool // bid id -> that bid's admission fact has been published (R4)
 	accepts          map[string]bool // auction id -> that lot's create-admission fact has been published
@@ -170,7 +166,6 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 		key: cfg.Key, relay: cfg.Relay, app: cfg.App, blockHash: cfg.BlockHash,
 		every: every, maxInterval: maxInterval, now: now, log: logger,
 		published: map[string]bool{},
-		receipted: map[string]bool{},
 		lots:      map[string]bool{},
 		admits:    map[string]bool{},
 		accepts:   map[string]bool{},
@@ -215,16 +210,15 @@ func (p *Publisher) Step(ctx context.Context) {
 	}
 	state.Height, state.Time = height, blockTime
 
-	// 1. Verdicts, receipts, lot state, acceptances and refusals first: each
-	//    one is a "meaningful change", and each result joins the commitment
-	//    gate below.  All five run on every pass; none may be skipped just
-	//    because another published something.
+	// 1. Verdicts, lot state, acceptances and refusals first: each one is a
+	//    "meaningful change", and each result joins the commitment gate below.
+	//    All four run on every pass; none may be skipped just because another
+	//    published something.
 	publishedVerdict := p.publishVerdicts(ctx, state, height)
-	publishedReceipt := p.publishReceipts(ctx, state, height)
 	publishedLots := p.publishLots(ctx, state, height)
 	publishedAccepts := p.publishAccepts(ctx, state, height)
 	publishedRefusals := p.publishRefusals(ctx, state, height)
-	publishedClaim := publishedVerdict || publishedReceipt || publishedLots || publishedAccepts || publishedRefusals
+	publishedClaim := publishedVerdict || publishedLots || publishedAccepts || publishedRefusals
 
 	appHashHex := hexOrEmpty(appHash)
 	now := p.now()
@@ -367,7 +361,7 @@ func (p *Publisher) publishVerdicts(ctx context.Context, state *State, height in
 			continue
 		}
 		// payout_token_sha256 stays null: a verdict is a CLAIM that a payout
-		// exists, never a receipt.  The mint is the authority on money moved
+		// exists, never a money fact.  The mint is the authority on money moved
 		// (REPLY §4.2).
 		ev, err := BuildVerdictEvent(p.key, verdict, height, blockHash, nil, p.now())
 		if err != nil {
@@ -384,116 +378,6 @@ func (p *Publisher) publishVerdicts(ctx context.Context, state *State, height in
 		}
 		p.mu.Lock()
 		p.published[id] = true
-		p.mu.Unlock()
-		p.record(rec)
-		any = true
-	}
-	return any
-}
-
-// publishReceipts publishes one receipt per settled escrow, anchored to the
-// SETTLE's committed height and that block's time -- the moment money moved,
-// not the publishing pass's height.  It returns whether anything was published,
-// so the caller can publish a commitment to accompany the change.  A receipt is
-// a receipt, not a heartbeat: it is published once per (bid, outcome), never on
-// a cadence.
-func (p *Publisher) publishReceipts(ctx context.Context, state *State, height int64) bool {
-	ids := make([]string, 0, len(state.Bids))
-	for id := range state.Bids {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids) // deterministic order across validators
-
-	any := false
-	for _, id := range ids {
-		bid := state.Bids[id]
-		if bid == nil || bid.Settled == "" {
-			continue
-		}
-		key := bid.ID + "|" + bid.Settled
-		p.mu.Lock()
-		done := p.receipted[key]
-		p.mu.Unlock()
-		if done {
-			continue
-		}
-		// A settle with no committed WHEN -- recorded before settledHeight
-		// existed, as every settle on the live root is -- can never be anchored:
-		// there is no height whose block hash proves it.  Both fields are checked
-		// because a record that names a height but no time could not be built
-		// either, and this branch is the one place a receipt is marked
-		// unpublishable, so it must not leave a shape that retries forever.
-		// Record ONE refusal and mark it: the alternative is a record per pass,
-		// for as long as the process lives.
-		if bid.SettledHeight <= 0 || bid.SettledAt <= 0 {
-			p.mu.Lock()
-			p.receipted[key] = true
-			p.mu.Unlock()
-			p.record(PublishRecord{Op: "refused", CommittedHeight: height, AuctionID: bid.Auction,
-				Outcome: bid.Settled, Reason: "settle_has_no_block_when"})
-			continue
-		}
-		// THE ORDERING RULE: the anchor is the SETTLE's committed height.  The
-		// production BlockHash reads the CometBFT BlockStore, which answers any
-		// retained past height.  If it is not readable, refuse and retry later.
-		blockHash, ok := p.blockHash(bid.SettledHeight)
-		if !ok || blockHash == "" {
-			p.record(PublishRecord{Op: "refused", CommittedHeight: height, Height: bid.SettledHeight,
-				AuctionID: bid.Auction, Outcome: bid.Settled, Reason: "committed_block_hash_unknown"})
-			continue
-		}
-		var kind int
-		var schema string
-		switch bid.Settled {
-		case "refund":
-			kind, schema = KindRefund, RefundSchema
-		case "settle":
-			kind, schema = KindSettle, SettleSchema
-		default:
-			// An unknown outcome can never be published: mark it so it is not
-			// retried forever.
-			p.mu.Lock()
-			p.receipted[key] = true
-			p.mu.Unlock()
-			p.record(PublishRecord{Op: "refused", CommittedHeight: height, Height: bid.SettledHeight,
-				AuctionID: bid.Auction, Outcome: bid.Settled, Reason: "unknown_settled_outcome"})
-			continue
-		}
-		out, err := receiptOutputs(bid.Out)
-		if err != nil {
-			p.mu.Lock()
-			p.receipted[key] = true
-			p.mu.Unlock()
-			p.record(PublishRecord{Op: "refused", CommittedHeight: height, Height: bid.SettledHeight,
-				AuctionID: bid.Auction, Outcome: bid.Settled, Reason: err.Error()})
-			continue
-		}
-		rc := ReceiptContent{
-			Schema: schema, AuctionID: bid.Auction, BidID: bid.ID, Outcome: bid.Settled,
-			Height: bid.SettledHeight, BlockHash: blockHash, SettledAt: bid.SettledAt,
-			ParamsVersion: paramsVersion(state.Params), Out: out,
-		}
-		var ev *Event
-		if kind == KindRefund {
-			ev, err = BuildRefundEvent(p.key, rc, p.now())
-		} else {
-			ev, err = BuildSettleEvent(p.key, rc, p.now())
-		}
-		rec := PublishRecord{Op: "receipt", CommittedHeight: height, Height: bid.SettledHeight,
-			Hash: blockHash, AuctionID: bid.Auction, Outcome: bid.Settled}
-		if err != nil {
-			rec.Error = err.Error()
-			p.record(rec)
-			continue
-		}
-		if err := p.relay.Publish(ctx, ev); err != nil {
-			// Do NOT mark it receipted: a transient relay failure retries.
-			rec.Error = err.Error()
-			p.record(rec)
-			continue
-		}
-		p.mu.Lock()
-		p.receipted[key] = true
 		p.mu.Unlock()
 		p.record(rec)
 		any = true

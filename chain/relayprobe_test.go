@@ -147,9 +147,9 @@ func TestObserverIdleResubscribesAndReplays(t *testing.T) {
 	if count < 2 {
 		t.Fatalf("sessions = %d, want at least 2 (one torn down idle, one replay)", count)
 	}
-	// 3 real kinds + the 1447 probe.
-	if len(allFilters[0]) != 4 {
-		t.Fatalf("first subscription filters = %d, want 4", len(allFilters[0]))
+	// 2 real kinds + the 1447 probe.
+	if len(allFilters[0]) != 3 {
+		t.Fatalf("first subscription filters = %d, want 3", len(allFilters[0]))
 	}
 	// The real kinds resume from the cursor, not from zero.  The probe is
 	// anchored near now instead: a cursor can lag days, and replaying every

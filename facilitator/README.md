@@ -13,6 +13,13 @@ Stopping it changes *when* the money moves, not *whether* it can — the recipie
 can execute the same committed template itself, and the chain publishes its own receipt
 once a settle commits. See `RUNBOOK.md`.
 
+> **Canonical home.** The authoritative implementation of this role is the courier
+> repository, `nostr://npub133y49c43jxvhvnhgkpvzvk3he6zxzldtdru8086hs570qerrydpqlvnuk4/relay.ngit.dev/auctions-facilitator`.
+> This copy under the chain repo's `facilitator/` is a **normative specification of the role** —
+> the frozen wire shapes and the trust boundary — not a second implementation to maintain in
+> parallel. On a conflict the courier repository wins on behaviour, and the chain's
+> `docs/KINDS.md` wins on wire shapes.
+
 ## What it implements
 
 - **CONTRACT-2026-11-24-settlement-facilitator.md §2** — read and verify kind 1451

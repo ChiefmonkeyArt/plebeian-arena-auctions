@@ -338,7 +338,7 @@ func TestCreateTitleBlankRefused(t *testing.T) {
 // edit adds these rules to Params, reorders Params, or changes the digest
 // encoding, this digest moves and every params_version the chain publishes
 // changes with it — which would break every client that compared a params
-// event against a receipt.  That must fail here, loudly, instead.
+// event against a fact it anchored earlier.  That must fail here, loudly, instead.
 const paramsVersionDigest = "59c82a68c2bf8437f4259422adeb107f373e62ac5e5da41c582e79045b532aeb"
 
 // paramsForRulesTest is a fixed Params literal: every digest-relevant field is

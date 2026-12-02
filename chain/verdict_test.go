@@ -450,3 +450,10 @@ func resignCopy(t *testing.T, sk *btcec.PrivateKey, ev *Event, tags [][]string) 
 	out.Sig = hex.EncodeToString(sig.Serialize())
 	return out
 }
+
+// resignContent re-signs an existing event with new content, keeping its kind
+// and tags, so a test can build a validly signed but altered event.
+func resignContent(t *testing.T, sk *btcec.PrivateKey, ev *Event, content string) *Event {
+	t.Helper()
+	return signEventTags(t, sk, ev.Kind, content, ev.CreatedAt, ev.Tags)
+}

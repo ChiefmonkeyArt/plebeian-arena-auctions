@@ -6,15 +6,10 @@ package main
 //   - a due outcome is signed with zero HTTP to /api/settle;
 //   - a restart mid-round does not publish a duplicate aggregate;
 //   - the published kind-1451 verifies against the committed digest and
-//     destinations;
-//   - a kind-1452 carrier commits a settle tx populating bid.Settled/bid.Out;
-//   - the 1443/1444 receipt matches the committed template output-for-output.
+//     destinations.
 
 import (
 	"context"
-	"encoding/hex"
-	"encoding/json"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -75,86 +70,6 @@ func TestDueOutcomeSignsWithZeroHTTPToApiSettle(t *testing.T) {
 	if !state.signed[ev1.ID+"|refund"] {
 		t.Fatal("the (bid, outcome) must be recorded as signed")
 	}
-}
-
-// TestSettleRefusesProofAmountNotInTheCommittedTemplate pins the amount binding
-// in verifySettle. Once a 1451 committee signature is public, anyone can mint a
-// proof for the committed (secret, r) — `B_ = H(secret) + r*G` carries no amount
-// — under a smaller denomination and carry it as a settlement. Without the
-// binding the chain would record a fraction of the payout as settled and leave
-// the untouched escrow refundable to the bidder after locktime.
-func TestSettleRefusesProofAmountNotInTheCommittedTemplate(t *testing.T) {
-	a, m, _, ev1 := dueRefundApp(t)
-	bid := a.st.Bids[ev1.ID]
-	template, outs, err := a.st.settlementOutputs(bid, "refund")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The same committed blinded point, under a different pinned denomination.
-	other := otherPinnedAmount(t, a.st.Params.Keys, outs[0].Amount)
-	forged := append([]SignOutput(nil), outs...)
-	forged[0] = SignOutput{Amount: other, ID: outs[0].ID, B: outs[0].B}
-
-	proofs := make([]Proof, len(forged))
-	for i, o := range forged {
-		bs := m.blindSign(t, o)
-		A, err := parsePub(a.st.Params.Keys[strconv.FormatInt(o.Amount, 10)])
-		if err != nil {
-			t.Fatal(err)
-		}
-		Cb, err := parsePub(bs.C_)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r, err := parseScalar(template.Outputs[i].R)
-		if err != nil {
-			t.Fatal(err)
-		}
-		C := add(Cb, neg(mul(r, A)))
-		pr := Proof{ID: o.ID, Amount: o.Amount, Secret: template.Outputs[i].Secret,
-			C:    hex.EncodeToString(C.SerializeCompressed()),
-			DLEQ: &DLEQ{E: bs.DLEQ.E, S: bs.DLEQ.S, R: template.Outputs[i].R}}
-		if err := verifyDLEQ(pr, A); err != nil {
-			t.Fatalf("the forged proof must be a real mint signature for its own amount: %v", err)
-		}
-		proofs[i] = pr
-	}
-	// The committee signature is the honest, committed one: it covers the
-	// template's amounts, which is exactly why the amount must be checked.
-	st := &settleTx{Bid: ev1.ID, Outcome: "refund", Proofs: proofs, Sig: groupSign(t, sigAllMessage(bid.Proofs, outs))}
-
-	_, err = a.st.verifySettle(st, tNow+2)
-	if err == nil {
-		t.Fatal("a proof whose amount is not the committed template's must be refused")
-	}
-	if !strings.Contains(err.Error(), "amount") {
-		t.Fatalf("refusal = %v, want the amount binding", err)
-	}
-	if r := finalize(t, a, 12, tNow+2, makeSettle(st)); r.TxResults[0].Code == 0 {
-		t.Fatal("a forged-amount settle must not commit")
-	}
-	if a.st.Bids[ev1.ID].Settled != "" {
-		t.Fatal("a forged-amount settle must not record a settlement")
-	}
-}
-
-// otherPinnedAmount returns the smallest pinned denomination other than not.
-func otherPinnedAmount(t *testing.T, keys map[string]string, not int64) int64 {
-	t.Helper()
-	best := int64(-1)
-	for k := range keys {
-		v, err := strconv.ParseInt(k, 10, 64)
-		if err != nil || v == not {
-			continue
-		}
-		if best == -1 || v < best {
-			best = v
-		}
-	}
-	if best == -1 {
-		t.Fatal("keyset has no denomination other than the template's")
-	}
-	return best
 }
 
 // TestCommitteeSignatureNormalisesTheStoreCase is the live-run regression: the CometBFT block
@@ -364,78 +279,4 @@ func TestPublished1451VerifiesAgainstCommittedDigestAndDestinations(t *testing.T
 		}
 	}
 	_ = myKey
-}
-
-// TestKind1452CarrierCommitsSettleTx: a 1452 event's content is the settleTx
-// payload; EventTransaction turns it into the settle: bytes parseSettle already
-// accepts, and FinalizeBlock records bid.Settled and bid.Out.
-func TestKind1452CarrierCommitsSettleTx(t *testing.T) {
-	a, m, _, ev1 := dueRefundApp(t)
-	alice := newBidder(t)
-	_ = alice
-	st := mintMove(t, a, m, ev1.ID, "refund", a.st.Bids[ev1.ID].Wallet, tNow+2)
-	content, err := json.Marshal(settlementCarrier{
-		Schema: SettlementCarrierSchema, Bid: st.Bid, Outcome: st.Outcome, Proofs: st.Proofs, Sig: st.Sig,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The courier is any key; for the test it is an unrelated bidder.
-	carrier := signEventTags(t, newBidder(t).sk, KindSettlementCarrier, string(content), tNow+2, [][]string{})
-	tx, err := EventTransaction(*carrier)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(string(tx), settlePrefix) {
-		t.Fatalf("EventTransaction(carrier) must return settle: bytes, got %q", string(tx))
-	}
-	r := finalize(t, a, 12, tNow+2, tx)
-	if r.TxResults[0].Code != 0 {
-		t.Fatalf("carrier tx refused: %s", r.TxResults[0].Log)
-	}
-	bid := a.st.Bids[ev1.ID]
-	if bid.Settled != "refund" {
-		t.Fatalf("bid.Settled = %q, want refund", bid.Settled)
-	}
-	if len(bid.Out) != len(st.Proofs) || len(bid.Out) == 0 {
-		t.Fatalf("bid.Out = %d proofs, want %d", len(bid.Out), len(st.Proofs))
-	}
-	for i, p := range st.Proofs {
-		if bid.Out[i].Amount != p.Amount || bid.Out[i].C != p.C || bid.Out[i].Secret != p.Secret {
-			t.Fatalf("bid.Out[%d] = %+v, want the committed proof %+v", i, bid.Out[i], p)
-		}
-	}
-}
-
-// TestReceiptMatchesCommittedTemplateOutputForOutput: after a real settle, the
-// publisher's 1443/1444 receipt carries an Out array that is the committed
-// template's outputs, proof for proof.
-func TestReceiptMatchesCommittedTemplateOutputForOutput(t *testing.T) {
-	a, m, _, ev1 := dueRefundApp(t)
-	st := mintMove(t, a, m, ev1.ID, "refund", a.st.Bids[ev1.ID].Wallet, tNow+2)
-	finalize(t, a, 12, tNow+2, makeSettle(st))
-	finalize(t, a, 13, tNow+3)
-	rec := &recordingRelay{}
-	pub := newTestPublisher(t, a, rec, StateCommitEvery, 0, func() int64 { return tNow + 3 })
-	pub.Step(context.Background())
-	evs := eventsOfKind(rec, KindRefund)
-	if len(evs) != 1 {
-		t.Fatalf("refund receipts = %d, want 1", len(evs))
-	}
-	c, err := ParseRefundEvent(evs[0], nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(c.Out) != len(st.Proofs) {
-		t.Fatalf("receipt Out = %d, want %d", len(c.Out), len(st.Proofs))
-	}
-	for i, p := range st.Proofs {
-		got := c.Out[i]
-		if got.Amount != p.Amount || got.ID != p.ID || got.Secret != p.Secret || got.C != p.C {
-			t.Fatalf("receipt Out[%d] = %+v, want the committed proof %+v", i, got, p)
-		}
-		if (got.DLEQ == nil) != (p.DLEQ == nil) {
-			t.Fatalf("receipt Out[%d] DLEQ presence mismatch", i)
-		}
-	}
 }
