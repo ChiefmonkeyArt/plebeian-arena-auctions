@@ -614,47 +614,69 @@ func TestV4VLightningShareFallsToSellerRemainder(t *testing.T) {
 	}
 }
 
-// A lightning row is excluded from the settle template, and its share rounding
-// to 0 sats does not trip the loss guard: it is not an output, so it cannot
-// strand escrow (the loss guard skips it).
+// A lightning row is excluded from the settle template: the committed outputs
+// are the payable rows decomposed plus the seller remainder, asserted against an
+// expectation computed here (not by re-running splitSats), and no output names
+// the lightning destination.
 func TestV4VLightningRowExcludedFromSettleTemplate(t *testing.T) {
 	recipient := realPub(t, 21)
-	// 50 bps of a 100-sat bid rounds to 0 sats -- the case the loss guard would
-	// refuse for a payable row.
-	rows := []SplitRow{splitRow("v4v", recipient, 3000), lightningRow("seller@example.com", 50)}
+	rows := []SplitRow{splitRow("v4v", recipient, 3000), lightningRow("seller@example.com", 2000)}
 	a, m, id, au := v4vCreateApp(t, rows)
-	outs, err := splitSats(au.SellerWallet, au.V4VSplit, 100, a.st.Params.Keys)
-	if err != nil {
-		t.Fatalf("split cannot be decomposed: %v", err)
+
+	// 100 sats, computed independently: the v4v row takes 30 (2+4+8+16); the
+	// seller's 70 (2+4+64) is its own 50 remainder PLUS the lightning 20. A
+	// lightning output would be 8+32=40 and is absent.
+	want := []splitOut{
+		{Recipient: recipient, Amount: 2}, {Recipient: recipient, Amount: 4},
+		{Recipient: recipient, Amount: 8}, {Recipient: recipient, Amount: 16},
+		{Recipient: au.SellerWallet, Amount: 2}, {Recipient: au.SellerWallet, Amount: 4},
+		{Recipient: au.SellerWallet, Amount: 64},
 	}
-	// 100 sats: v4v 30 (2+4+8+16), seller 70 (2+4+64) -- the 0-sat lightning row
-	// adds nothing.
-	if len(outs) != 7 {
-		t.Fatalf("want 7 outputs (v4v 4 + seller 3), got %d: %+v", len(outs), outs)
-	}
+
 	bob := newBidder(t)
 	ev, _ := v4vBid(t, a, m, bob, id, 100, "f0", nil, nil)
 	if err := a.st.applyBid(ev, tNow, 11, true, true); err != nil {
 		t.Fatalf("a bid whose template omits the lightning row must be admitted: %v", err)
 	}
 	stored := a.st.Bids[ev.ID].OutcomeTemplates.Settle.Outputs
-	if len(stored) != len(outs) {
-		t.Fatalf("the committed template must carry exactly the payable outputs: %d stored, %d expected", len(stored), len(outs))
+	if len(stored) != len(want) {
+		t.Fatalf("want %d settled outputs, got %d", len(want), len(stored))
 	}
 	for i, out := range stored {
 		r, err := sigAllOutputRecipient(out.Secret)
 		if err != nil {
 			t.Fatalf("output %d: %v", i, err)
 		}
-		if !sameKey(r, recipient) && !sameKey(r, au.SellerWallet) {
-			t.Fatalf("settle output %d pays %s, which is neither the v4v row nor the seller", i, r)
+		if !sameKey(r, want[i].Recipient) || out.Amount != want[i].Amount {
+			t.Fatalf("settled output %d = {%s %d}, want {%s %d}", i, r, out.Amount, want[i].Recipient, want[i].Amount)
+		}
+		// Nothing may name the custodial destination: it is not a payout key.
+		if strings.Contains(out.Secret, "seller@example.com") {
+			t.Fatalf("settled output %d carries the lightning destination in its secret: %s", i, out.Secret)
 		}
 	}
 }
 
-// A template that adds an output for a lightning row is refused: a lightning
-// row is not in the committed split's output set.
-func TestV4VSettleTemplatePayingLightningRowRefused(t *testing.T) {
+// A lightning share that rounds to 0 sats does not refuse the bid: it is not an
+// output, so it cannot strand escrow and the loss guard skips it.
+func TestV4VLightningZeroShareDoesNotTripLossGuard(t *testing.T) {
+	// 50 bps of a 100-sat bid floors to 0 sats -- the case the loss guard would
+	// refuse for a payable row.
+	rows := []SplitRow{splitRow("v4v", realPub(t, 21), 3000), lightningRow("seller@example.com", 50)}
+	a, m, id, au := v4vCreateApp(t, rows)
+	if len(au.V4VSplit) != 2 || 100*au.V4VSplit[1].AllocationBps/v4vTotalBps != 0 {
+		t.Fatalf("fixture must carry a lightning row that rounds to 0 sats: %+v", au.V4VSplit)
+	}
+	bob := newBidder(t)
+	ev, _ := v4vBid(t, a, m, bob, id, 100, "f3", nil, nil)
+	if err := a.st.applyBid(ev, tNow, 11, true, true); err != nil {
+		t.Fatalf("a 0-sat lightning share must not trip the loss guard: %v", err)
+	}
+}
+
+// A settle template with an extra output is refused by the output-set length
+// check -- the generic case, with an uncommitted recipient.
+func TestV4VSettleTemplateExtraOutputRefused(t *testing.T) {
 	rows := []SplitRow{splitRow("v4v", realPub(t, 21), 3000), lightningRow("seller@example.com", 2000)}
 	a, m, id, _ := v4vCreateApp(t, rows)
 	bob := newBidder(t)
@@ -667,6 +689,71 @@ func TestV4VSettleTemplatePayingLightningRowRefused(t *testing.T) {
 	err := a.st.applyBid(ev, tNow, 11, true, true)
 	if err == nil || !strings.Contains(err.Error(), "adds an output that is not in the committed v4v split") {
 		t.Fatalf("want a template that adds an output refused, got %v", err)
+	}
+}
+
+// The case that matters for a lightning row: a template that pays the custodial
+// share on-chain -- the row's 20 sats as outputs "locked to the destination" --
+// is refused, because the chain's output set has no lightning entry at all.
+func TestV4VSettleTemplatePayingLightningShareOnChainRefused(t *testing.T) {
+	rows := []SplitRow{splitRow("v4v", realPub(t, 21), 3000), lightningRow("seller@example.com", 2000)}
+	a, m, id, _ := v4vCreateApp(t, rows)
+	bob := newBidder(t)
+	// A key standing in for the destination (a lightning row has no P2PK key).
+	standIn := realPub(t, 98)
+	ev, _ := v4vBid(t, a, m, bob, id, 100, "f2", func(tpl *sigAllSignedTemplate) {
+		// The lightning row's 20 sats, decomposed (16+4), appended as payable
+		// outputs: a template that turns the obligation into a payout.
+		tpl.Outputs = append(tpl.Outputs,
+			mkOut(standIn, 16, 70, m.id, "f2"),
+			mkOut(standIn, 4, 71, m.id, "f2"))
+	}, nil)
+	err := a.st.applyBid(ev, tNow, 11, true, true)
+	if err == nil || !strings.Contains(err.Error(), "adds an output that is not in the committed v4v split") {
+		t.Fatalf("want paying a lightning share on-chain refused, got %v", err)
+	}
+}
+
+// The canonical order is TOTAL: two lightning rows canonicalise identically in
+// either input order, and a supersession that only reorders them is not an
+// immutable change (the documented "a cosmetic reorder is not a change").
+func TestV4VLightningCanonicalOrderIsTotal(t *testing.T) {
+	forward := []SplitRow{lightningRow("alpha@example.com", 1000), lightningRow("beta@example.com", 500)}
+	reversed := []SplitRow{lightningRow("beta@example.com", 500), lightningRow("alpha@example.com", 1000)}
+
+	canonical, err := validateV4VSplit(forward)
+	if err != nil {
+		t.Fatalf("forward split refused: %v", err)
+	}
+	other, err := validateV4VSplit(reversed)
+	if err != nil {
+		t.Fatalf("reversed split refused: %v", err)
+	}
+	if !splitEqual(canonical, other) {
+		t.Fatalf("the canonical split must not depend on input order: %+v vs %+v", canonical, other)
+	}
+	if canonical[0].Destination != "alpha@example.com" || canonical[1].Destination != "beta@example.com" {
+		t.Fatalf("lightning rows must sort by destination: %+v", canonical)
+	}
+
+	// A supersession that only reorders the rows is accepted, not refused as
+	// immutable_field_changed V4VSplit.
+	s := newState()
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+	seller := newBidder(t)
+	c := baseCreate()
+	c.V4VSplit = forward
+	root := createWithD(t, seller.sk, string(must(json.Marshal(c))), tNow)
+	if err := s.applyCreate(root, tNow, 1, true); err != nil {
+		t.Fatalf("fixture root create refused: %v", err)
+	}
+	au := s.Auctions[coordOf(root.Pubkey, "v4v-lot")]
+	c2 := baseCreate()
+	c2.V4VSplit = reversed
+	ev := createWithTags(t, seller.sk, string(must(json.Marshal(c2))), tNow+20,
+		[][]string{{"e", au.RootID}})
+	if err := s.applyCreate(ev, tNow+20, 3, true); err != nil {
+		t.Fatalf("a supersession that only reorders lightning rows must be accepted: %v", err)
 	}
 }
 

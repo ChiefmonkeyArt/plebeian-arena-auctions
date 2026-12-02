@@ -222,13 +222,19 @@ func validateV4VSplit(rows []SplitRow) ([]CommittedSplitRow, error) {
 	if total > v4vTotalBps {
 		return nil, fmt.Errorf("v4v_split_total_exceeds_10000: %d basis points allocated", total)
 	}
-	// Canonical order: role (validator < v4v), then recipient pubkey bytes. The
-	// committed order is what the settle template must reproduce.
+	// Canonical order: role (validator < v4v < lightning), then recipient pubkey
+	// bytes, then destination. The committed order is what the settle template
+	// must reproduce, and it must be TOTAL: a lightning row has no recipient
+	// pubkey, so the destination is its tie-break or two reordered lightning
+	// rows would compare unequal (a cosmetic reorder would read as a change).
 	sort.SliceStable(out, func(i, j int) bool {
-		if roleRank(out[i].Role) != roleRank(out[j].Role) {
-			return roleRank(out[i].Role) < roleRank(out[j].Role)
+		if ri, rj := roleRank(out[i].Role), roleRank(out[j].Role); ri != rj {
+			return ri < rj
 		}
-		return out[i].RecipientPubkey < out[j].RecipientPubkey
+		if out[i].RecipientPubkey != out[j].RecipientPubkey {
+			return out[i].RecipientPubkey < out[j].RecipientPubkey
+		}
+		return out[i].Destination < out[j].Destination
 	})
 	return out, nil
 }

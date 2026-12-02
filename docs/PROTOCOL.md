@@ -251,16 +251,27 @@ escrow is refused as already spent.
 Committed **at auction creation**, because the settle template is pre-signed and a split
 chosen later cannot be in it.
 
-- Rows: `{role: "validator" | "v4v", recipient_pubkey, allocation_bps}`, integer bps.
-- `seller_remainder_bps = 10000 − Σ(allocations)`. Duplicate recipient pubkeys refused.
-- Role set exactly `validator | v4v`. Total ≤ 10000.
-- **Immutable after first publish** — the split is a money field (§8).
+- Rows: `{role: "validator" | "v4v", recipient_pubkey, allocation_bps}`, integer bps, plus
+  `{role: "lightning", destination, allocation_bps}` rows (below).
+- `seller_remainder_bps = 10000 − Σ(allocations)` — **all** rows count, including `lightning`.
+  Duplicate recipient pubkeys refused.
+- Role set exactly `validator | v4v | lightning`. Total ≤ 10000.
+- **`lightning` rows are custodial obligations, not payouts.** A `lightning` row names a
+  `destination` (a lud16 address or an LNURL) that the **seller** owes the share to. It
+  carries **no usable P2PK key**, its destinations are unique across lightning rows, and it is
+  **never a settle template output** — its share falls to the seller remainder, which the
+  seller then owes onward off-chain. No other role may carry a destination. On-chain the chain
+  holds no discharge record; discharge is a public, sender-authored receipt off-chain.
+- **Immutable after first publish** — the split is a money field (§8), `destination` included.
 - **The settle template must match the committed split exactly**: same recipients, amounts and
-  order. A template that omits, adds, reorders or reprices a row is refused by name. **The mint
-  knows nothing about V4V** — this is a protocol rule, not a mint rule.
+  order, over the **payable** rows only (a `lightning` row contributes no output). A template
+  that omits, adds, reorders or reprices a payable row is refused by name. **The mint knows
+  nothing about V4V** — this is a protocol rule, not a mint rule.
 - **A refund template must not carry a split row.**
-- Rounding: floor auxiliary rows, remainder to the seller, so the outputs sum to the bid
-  **exactly**.
+- Rounding: floor payable rows, remainder to the seller, so the outputs sum to the bid
+  **exactly**. A payable row that rounds to 0 sats refuses the bid (the loss guard); a
+  `lightning` row that rounds to 0 sats is still just an obligation of 0 sats and refuses
+  nothing, because it cannot strand escrow.
 
 ---
 
