@@ -244,6 +244,17 @@ async function placeBid(n, a, amount, { quiet = false, auto = false, steps = nul
     try {
       const r = await api.bid(id, fa, amount, locked);
       onSent?.(amount, r);
+      if (r.inFlight) {
+        // The chain did not insert the tx (another submitter already had it),
+        // but it is not rejected: the escrow is locked and the bid is in flight,
+        // so it must NOT be stranded. The state poll shows it once a block
+        // records it.
+        ledger(n, 'hold', amount, `Locked to the validators' FROST key · ${short(fa.title, 30)}`);
+        saveW(); refreshBal(n).catch(() => {});
+        if (!quiet || n === ui.me) burst();
+        if (n === ui.me && !quiet) toast(`Bid <b>${fmt(amount)}</b> in flight · awaiting a block`, 'info');
+        return { ok: true, pending: true };
+      }
       if (r.late) {
         // on chain as a void bid: the validators refund it as soon as it lands
         ledger(n, 'hold', amount, `Too late (${r.late}) · refund on its way`);
@@ -837,7 +848,8 @@ document.addEventListener('click', async (e) => {
       const lot = randomLot(el.dataset.mode);
       try {
         const r = await api.createAuction(meId(), lot);
-        toast(`Listed <b>${esc(short(lot.title, 30))}</b> as ${esc(lot.name)} · ${lot.mode === 'antisnipe' ? `anti-snipe ${lot.windowSec}s` : 'fixed time'}`, 'good');
+        if (r.inFlight) toast(`Listing <b>${esc(short(lot.title, 30))}</b> in flight · awaiting a block`, 'info');
+        else toast(`Listed <b>${esc(short(lot.title, 30))}</b> as ${esc(lot.name)} · ${lot.mode === 'antisnipe' ? `anti-snipe ${lot.windowSec}s` : 'fixed time'}`, 'good');
         $$('.drawer').forEach((x) => { x.hidden = true; });
         ui.lot = r.id; ui.pinned = true; burst();
       } catch (err) { quickAt = 0; toast(esc(String(err.message).replace(/^.*log='([^']+)'.*$/, '$1')), 'danger'); }
@@ -907,7 +919,8 @@ document.addEventListener('submit', async (e) => {
       const lot = { title: d.title, description: d.description, image: d.image, category: '', startPrice: +d.startPrice, minIncrement: +d.minIncrement, durationSec: +d.durationSec, mode: d.mode };
       if (d.mode === 'antisnipe') lot.windowSec = +d.windowSec;
       const r = await api.createAuction(meId(), lot);
-      toast(`Listed <b>${esc(d.title.slice(0, 30))}</b> · signed and accepted by ${esc(r.via)}`, 'good');
+      if (r.inFlight) toast(`Listing <b>${esc(d.title.slice(0, 30))}</b> in flight · awaiting a block`, 'info');
+      else toast(`Listed <b>${esc(d.title.slice(0, 30))}</b> · signed and accepted by ${esc(r.via)}`, 'good');
       $$('.drawer').forEach((x) => { x.hidden = true; });
       ui.lot = r.id; ui.pinned = true; burst();
     } catch (err) { toast(esc(String(err.message).replace(/^.*log='([^']+)'.*$/, '$1')), 'danger'); }

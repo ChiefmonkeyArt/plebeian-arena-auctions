@@ -240,7 +240,20 @@ export class ArenaClient {
     return this.signEvent(id, { kind, created_at: Math.floor(Date.now() / 1000), tags, content: JSON.stringify(content) });
   }
 
-  async submit(ev) { return this.j('/api/tx', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(ev) }); }
+  // The chain's /api/tx answers 200 when a validator INSERTED the tx, 400 for a
+  // terminal rejection, 503 when none was reachable, and 409 with inFlight:true
+  // when another submitter already had it (a CometBFT mempool cache hit, which
+  // the node answers before CheckTx runs). The 409 is NOT a rejection: the tx is
+  // in flight, so it is returned rather than thrown, and the caller treats it as
+  // pending -- never as a stranded escrow.
+  async submit(ev) {
+    try {
+      return await this.j('/api/tx', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(ev) });
+    } catch (e) {
+      if (e.status === 409 && e.body && e.body.inFlight) return e.body;
+      throw e;
+    }
+  }
 
   // The auction's identity is (seller, d) — our own coordinate
   // a = 1440:<seller>:<d>, not NIP-01 addressability (1440 is a REGULAR kind,

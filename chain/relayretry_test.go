@@ -535,9 +535,8 @@ func TestRelayCursorNeverMovesBackwards(t *testing.T) {
 
 // TestRPCSubmitterFanOut: the fan-out succeeds when at least one endpoint takes
 // the tx, and classifies a total failure by whether any refusal was transient.
-// A cache hit ("tx already exists in cache") is NOT success: CometBFT answers it
-// before CheckTx runs, so nothing was inserted; it is in-flight and retryable,
-// but a real terminal answer beats it.
+// A cache hit is not classified here: it is resolved by the node's /check_tx
+// (TestRPCSubmitterCacheHitResolvedByCheckTx).
 func TestRPCSubmitterFanOut(t *testing.T) {
 	secret := nostr.GeneratePrivateKey()
 	event := signedCreate(t, secret, "Fan out", 1_800_000_300)
@@ -546,52 +545,11 @@ func TestRPCSubmitterFanOut(t *testing.T) {
 	accept, _ := fakeRPCServer(t, `{"result":{"code":0,"log":"","hash":"CAFE"}}`)
 	transient, _ := fakeRPCServer(t, `{"error":{"message":"endpoint is closed while node is catching up"}}`)
 	terminal, _ := fakeRPCServer(t, `{"result":{"code":1,"log":"invalid signature"}}`)
-	cache, _ := fakeRPCServer(t, `{"error":{"message":"tx already exists in cache"}}`)
 
 	// One acceptor among failures is still success.
 	result, err := RPCSubmitter{URLs: []string{transient.URL, accept.URL, terminal.URL}}.SubmitEvent(context.Background(), wire)
 	if err != nil {
 		t.Fatalf("fan-out with one acceptor: %v", err)
-	}
-	if result.TxHash != "CAFE" {
-		t.Fatalf("hash = %q, want CAFE", result.TxHash)
-	}
-
-	// Already-in-cache is NOT success: it is in-flight, never transient and
-	// never the application's answer.
-	_, err = RPCSubmitter{URLs: []string{cache.URL}}.SubmitEvent(context.Background(), wire)
-	if err == nil {
-		t.Fatal("a cache hit must not be reported as success")
-	}
-	if !IsInFlightSubmit(err) {
-		t.Fatalf("cache-hit fan-out error = %v, want in-flight", err)
-	}
-	if IsTransientSubmit(err) || IsAppRejection(err) {
-		t.Fatalf("cache-hit fan-out error = %v, want neither transient nor an app rejection", err)
-	}
-	if !strings.Contains(err.Error(), "already exists in cache") {
-		t.Fatalf("cache-hit error %q lost the node's message", err)
-	}
-
-	// A cache hit beside a real terminal answer: the answer wins.
-	_, err = RPCSubmitter{URLs: []string{cache.URL, terminal.URL}}.SubmitEvent(context.Background(), wire)
-	if err == nil || IsInFlightSubmit(err) || IsTransientSubmit(err) {
-		t.Fatalf("cache+terminal fan-out error = %v, want the terminal answer to win", err)
-	}
-	if !strings.Contains(err.Error(), "CheckTx rejected:") {
-		t.Fatalf("cache+terminal error %q lost the terminal text", err)
-	}
-
-	// A cache hit beside a transient refusal stays retryable.
-	_, err = RPCSubmitter{URLs: []string{cache.URL, transient.URL}}.SubmitEvent(context.Background(), wire)
-	if err == nil || !IsTransientSubmit(err) {
-		t.Fatalf("cache+transient fan-out error = %v, want transient", err)
-	}
-
-	// A cache hit beside a real insertion is success.
-	result, err = RPCSubmitter{URLs: []string{cache.URL, accept.URL}}.SubmitEvent(context.Background(), wire)
-	if err != nil {
-		t.Fatalf("cache+acceptor fan-out: %v", err)
 	}
 	if result.TxHash != "CAFE" {
 		t.Fatalf("hash = %q, want CAFE", result.TxHash)
@@ -617,53 +575,4 @@ func TestRPCSubmitterFanOut(t *testing.T) {
 	if !strings.Contains(err.Error(), "CheckTx rejected:") {
 		t.Fatalf("terminal error %q lost the CheckTx text", err)
 	}
-}
-
-// TestObserverCacheHitDoesNotSettleOrAdvance: a CometBFT cache hit means another
-// submitter already has the tx.  It is NOT a commit: the event must not settle,
-// the durable cursor must not advance, and the worker must keep retrying (past
-// maxAppRetries, which bounds only a real application rejection) until the state
-// resolves -- and only then does the cursor move.
-func TestObserverCacheHitDoesNotSettleOrAdvance(t *testing.T) {
-	secret := nostr.GeneratePrivateKey()
-	event := signedCreate(t, secret, "Cache hit hold", 1_800_000_150)
-
-	submitter := NewMemorySubmitter()
-	submitter.FailAlways(event.ID, &SubmitFailure{InFlight: true, Message: "tx already in flight: tx already exists in cache"})
-
-	cursor := newFakeCursor()
-	observer, err := NewObserver(ObserverConfig{
-		URL: "ws://cache.example", Submitter: submitter, Cursor: cursor,
-		Logger: quietLogger(), RetryBackoff: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	observer.RunRetriesForTest(ctx)
-
-	observer.HandleForTest(ctx, &event)
-
-	// The cache hit must be retried -- and past the app-rejection cap, since a
-	// cache hit is not the application answering.
-	waitFor(t, 5*time.Second, func() bool { return submitter.Attempts(event.ID) > maxAppRetries },
-		"the in-flight submit to be retried past the app-rejection cap")
-	if since, _ := cursor.since("ws://cache.example"); !since.IsZero() {
-		t.Fatalf("cursor advanced to %s on a cache hit, which must never settle the event", since)
-	}
-	if committed, _, _, _ := observer.Stats(); committed != 0 {
-		t.Fatalf("committed = %d, want 0: a cache hit is not a commit", committed)
-	}
-	if dropped := observer.Dropped(); dropped != 0 {
-		t.Fatalf("dropped = %d, want 0: an in-flight event must be retried, not dropped", dropped)
-	}
-
-	// The state resolves: the next attempt really commits, and only then does
-	// the durable cursor advance.
-	submitter.ClearFailures(event.ID)
-	waitFor(t, 5*time.Second, func() bool {
-		since, id := cursor.since("ws://cache.example")
-		return since.Unix() == int64(event.CreatedAt) && id == event.ID
-	}, "the cursor to advance once the event is really settled")
 }
