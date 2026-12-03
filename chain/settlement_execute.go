@@ -71,9 +71,30 @@ type settlementExecutor interface {
 	// Execute swaps the escrow into the committed outputs. "Already spent and
 	// the committed outputs restore" is success.
 	Execute(ctx context.Context, st *State, bid *Bid, outcome, committeeSig string) error
-	// Spent reports whether the escrow is already spent at the mint (NUT-07).
-	Spent(ctx context.Context, st *State, bid *Bid) (bool, error)
+	// Check asks the mint where the escrow stands for this outcome. SPENT
+	// alone is not proof the move happened: it is complete only when the
+	// mint restores the committed outputs (NUT-09) and their DLEQ verifies.
+	Check(ctx context.Context, st *State, bid *Bid, outcome string) (escrowStatus, error)
 }
+
+// escrowStatus is what the mint says about one escrow and one outcome.
+type escrowStatus int
+
+const (
+	escrowUnspent   escrowStatus = iota // still in escrow: the move is ours to make
+	escrowCompleted                     // spent into the committed outputs, DLEQ verified
+	escrowElsewhere                     // spent, but NOT into the committed outputs
+)
+
+// errUnresolved marks a move the mint answered definitively but that did not
+// end in the committed outputs: the escrow is spent and the outputs do not
+// restore, or the mint's signatures fail their DLEQ. Retrying cannot help, so
+// the move is recorded "unresolved" and reported, never counted as paid.
+var errUnresolved = errors.New("unresolved")
+
+// errNotRestored: the mint answered restore but has not signed every
+// committed output.
+var errNotRestored = errors.New("committed outputs not restored")
 
 // settlementRank is this validator's 0-based position among validators
 // sorted by lowercase pubkey, or -1 when it is not a validator.
@@ -175,21 +196,48 @@ func (x *mintExecutor) Execute(ctx context.Context, st *State, bid *Bid, outcome
 			return swapErr
 		}
 		sigs, err = x.restore(ctx, mint, outs)
+		if errors.Is(err, errNotRestored) {
+			return fmt.Errorf("%w: escrow spent at %s but not into the committed %s outputs", errUnresolved, mint, outcome)
+		}
 		if err != nil {
 			return fmt.Errorf("escrow already spent; restore of the committed outputs failed: %w", err)
 		}
 	}
 	// The move is done once every output unblinds and its DLEQ checks out.
-	_, err = unblindCommittedOutputs(st.Params, template, outs, sigs)
-	return err
+	// The mint has already answered, so a failure here is not retried.
+	if _, err = unblindCommittedOutputs(st.Params, template, outs, sigs); err != nil {
+		return fmt.Errorf("%w: %v", errUnresolved, err)
+	}
+	return nil
 }
 
-func (x *mintExecutor) Spent(ctx context.Context, st *State, bid *Bid) (bool, error) {
+func (x *mintExecutor) Check(ctx context.Context, st *State, bid *Bid, outcome string) (escrowStatus, error) {
+	template, outs, err := st.settlementOutputs(bid, outcome)
+	if err != nil {
+		return escrowUnspent, err
+	}
 	mint, err := committedMint(st)
 	if err != nil {
-		return false, err
+		return escrowUnspent, err
 	}
-	return x.spent(ctx, mint, bid.Proofs)
+	spent, err := x.spent(ctx, mint, bid.Proofs)
+	if err != nil {
+		return escrowUnspent, err
+	}
+	if !spent {
+		return escrowUnspent, nil
+	}
+	sigs, err := x.restore(ctx, mint, outs)
+	if errors.Is(err, errNotRestored) {
+		return escrowElsewhere, nil
+	}
+	if err != nil {
+		return escrowUnspent, err
+	}
+	if _, err := unblindCommittedOutputs(st.Params, template, outs, sigs); err != nil {
+		return escrowElsewhere, nil
+	}
+	return escrowCompleted, nil
 }
 
 func (x *mintExecutor) post(ctx context.Context, url string, body any, out any) (int, []byte, error) {
@@ -289,8 +337,11 @@ func (x *mintExecutor) restore(ctx context.Context, mint string, outs []SignOutp
 	if err != nil || code != 200 {
 		return nil, fmt.Errorf("restore at %s failed (HTTP %d)", mint, code)
 	}
-	if len(r.Signatures) != len(outs) || len(r.Outputs) != len(outs) {
-		return nil, fmt.Errorf("restore at %s returned %d of %d outputs", mint, len(r.Signatures), len(outs))
+	if len(r.Signatures) != len(r.Outputs) {
+		return nil, fmt.Errorf("restore at %s: %d signatures for %d outputs", mint, len(r.Signatures), len(r.Outputs))
+	}
+	if len(r.Outputs) != len(outs) {
+		return nil, fmt.Errorf("%w: restore at %s returned %d of %d", errNotRestored, mint, len(r.Outputs), len(outs))
 	}
 	byB := make(map[string]mintBlindSig, len(r.Outputs))
 	for i, o := range r.Outputs {
@@ -300,7 +351,7 @@ func (x *mintExecutor) restore(ctx context.Context, mint string, outs []SignOutp
 	for i, o := range outs {
 		s, ok := byB[o.B]
 		if !ok {
-			return nil, fmt.Errorf("restore at %s is missing committed output %d", mint, i)
+			return nil, fmt.Errorf("%w: restore at %s is missing committed output %d", errNotRestored, mint, i)
 		}
 		ordered[i] = s
 	}
@@ -355,11 +406,54 @@ type execState struct {
 
 	mu       sync.Mutex
 	sem      chan struct{}
-	done     map[string]string // key -> how it completed: executed | spent-elsewhere | past-locktime
+	done     map[string]string // key -> how it ended: executed | completed-elsewhere | unresolved | past-locktime
 	cleared  map[string]bool   // a backup rank saw the escrow still unspent, so it may sign
 	inflight map[string]bool
 	fails    map[string]int
 	next     map[string]int64
+
+	// Operator counters for /status, since this process started.
+	stats      map[string]int64
+	unresolved []string // the most recent unresolved moves, newest last
+}
+
+// settlementStatKeys are the counters /status always shows.
+var settlementStatKeys = []string{"signed", "executed", "completedElsewhere", "failed", "unresolved", "pastLocktime", "expired"}
+
+// maxUnresolvedListed bounds the unresolved list /status shows.
+const maxUnresolvedListed = 50
+
+func (x *execState) count(name string) {
+	x.mu.Lock()
+	x.stats[name]++
+	x.mu.Unlock()
+}
+
+// snapshot is the settlement section of /status.
+func (x *execState) snapshot() map[string]any {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	out := map[string]any{}
+	for _, k := range settlementStatKeys {
+		out[k] = x.stats[k]
+	}
+	out["inflight"] = len(x.inflight)
+	out["unresolvedMoves"] = append([]string{}, x.unresolved...)
+	return out
+}
+
+// markUnresolved records a move the mint answered but that did not end in the
+// committed outputs. It is never retried and never counted as paid.
+func (x *execState) markUnresolved(key, bid, outcome string, why error) {
+	log.Printf("settlement: UNRESOLVED %s: %v (needs an operator)", key, why)
+	x.mu.Lock()
+	x.stats["unresolved"]++
+	x.unresolved = append(x.unresolved, key)
+	if len(x.unresolved) > maxUnresolvedListed {
+		x.unresolved = x.unresolved[len(x.unresolved)-maxUnresolvedListed:]
+	}
+	x.mu.Unlock()
+	x.markDone(key, bid, outcome, "unresolved")
 }
 
 func newExecState(exec settlementExecutor, journal *settlementJournal) *execState {
@@ -367,7 +461,7 @@ func newExecState(exec settlementExecutor, journal *settlementJournal) *execStat
 		exec: exec, journal: journal, deadline: settlementExecDeadline,
 		sem:  make(chan struct{}, settlementExecWorkers),
 		done: map[string]string{}, cleared: map[string]bool{}, inflight: map[string]bool{},
-		fails: map[string]int{}, next: map[string]int64{},
+		fails: map[string]int{}, next: map[string]int64{}, stats: map[string]int64{},
 	}
 	x.dispatch = func(f func()) { go f() }
 	if journal != nil {
@@ -412,6 +506,7 @@ func (x *execState) isCleared(key string) bool {
 func (x *execState) failed(key string, now int64) {
 	x.mu.Lock()
 	x.fails[key]++
+	x.stats["failed"]++
 	x.next[key] = now + signerRetryInSec(x.fails[key])
 	x.mu.Unlock()
 }

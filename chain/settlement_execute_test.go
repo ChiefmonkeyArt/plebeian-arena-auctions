@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -260,6 +261,7 @@ type recordingExecutor struct {
 	mu     sync.Mutex
 	calls  []string
 	spent  bool
+	status escrowStatus
 	checks int
 	panic  bool
 	err    error
@@ -275,11 +277,17 @@ func (r *recordingExecutor) Execute(ctx context.Context, st *State, bid *Bid, ou
 	return r.err
 }
 
-func (r *recordingExecutor) Spent(ctx context.Context, st *State, bid *Bid) (bool, error) {
+func (r *recordingExecutor) Check(ctx context.Context, st *State, bid *Bid, outcome string) (escrowStatus, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.checks++
-	return r.spent, nil
+	if r.status != escrowUnspent {
+		return r.status, nil
+	}
+	if r.spent {
+		return escrowCompleted, nil
+	}
+	return escrowUnspent, nil
 }
 
 // passFor builds a validator's settlement state with inline mint jobs.
@@ -338,9 +346,9 @@ func TestTheFirstRankExecutesAtOnceAndABackupFailsOver(t *testing.T) {
 	}
 }
 
-// TestABackupSkipsAMoveTheMintAlreadyShowsSpent: a healthy first rank costs
+// TestABackupSkipsAMoveTheMintShowsCompleted: a healthy first rank costs
 // the backups one checkstate, no FROST round and no swap.
-func TestABackupSkipsAMoveTheMintAlreadyShowsSpent(t *testing.T) {
+func TestABackupSkipsAMoveTheMintShowsCompleted(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 	_, k1, vs := twoValidators(t)
@@ -430,5 +438,129 @@ func TestSettlementRank(t *testing.T) {
 	k0, k1, vs := twoValidators(t)
 	if settlementRank(vs, k0) != 0 || settlementRank(vs, k1) != 1 || settlementRank(vs, "not-a-validator") != -1 {
 		t.Fatal("rank must follow sorted pubkeys, -1 for a non-validator")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// SPENT is not paid (the committed outputs must restore), and the operator
+// surface
+
+// TestSpentIntoOtherOutputsIsNotCompleted: an escrow the mint shows SPENT but
+// whose committed outputs it never signed is unresolved, not paid.
+func TestSpentIntoOtherOutputsIsNotCompleted(t *testing.T) {
+	a, m, _, ev1 := dueRefundApp(t)
+	mint, mintSrv := newFakeArenaMint(t, m)
+	a.st.Params.MintURL = mintSrv.URL
+	bid := a.st.Bids[ev1.ID]
+	x := newMintExecutor()
+	if got, err := x.Check(context.Background(), a.st, bid, "refund"); err != nil || got != escrowUnspent {
+		t.Fatalf("fresh escrow: status %v, err %v; want unspent", got, err)
+	}
+	// Someone spent the escrow into outputs that are not the committed ones.
+	mint.mu.Lock()
+	for _, p := range bid.Proofs {
+		mint.spent[p.Secret] = true
+	}
+	mint.mu.Unlock()
+	if got, err := x.Check(context.Background(), a.st, bid, "refund"); err != nil || got != escrowElsewhere {
+		t.Fatalf("spent elsewhere: status %v, err %v; want elsewhere", got, err)
+	}
+	err := x.Execute(context.Background(), a.st, bid, "refund", committeeSigFor(t, a, bid))
+	if !errors.Is(err, errUnresolved) {
+		t.Fatalf("execute over a foreign spend must be unresolved, got %v", err)
+	}
+}
+
+// TestSpentIntoTheCommittedOutputsIsCompleted: the same check passes once
+// the committed outputs restore with a valid DLEQ.
+func TestSpentIntoTheCommittedOutputsIsCompleted(t *testing.T) {
+	a, m, _, ev1 := dueRefundApp(t)
+	_, mintSrv := newFakeArenaMint(t, m)
+	a.st.Params.MintURL = mintSrv.URL
+	bid := a.st.Bids[ev1.ID]
+	x := newMintExecutor()
+	if err := x.Execute(context.Background(), a.st, bid, "refund", committeeSigFor(t, a, bid)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := x.Check(context.Background(), a.st, bid, "refund"); err != nil || got != escrowCompleted {
+		t.Fatalf("status %v, err %v; want completed", got, err)
+	}
+}
+
+// TestABackupReportsAForeignSpendAsUnresolved: no round, no swap, never
+// counted as paid, and visible on /status.
+func TestABackupReportsAForeignSpendAsUnresolved(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	_, k1, vs := twoValidators(t)
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
+	ex := &recordingExecutor{status: escrowElsewhere}
+	s := passFor(ex, nil)
+	settlementTick(a, pub, signer, vs, k1, s)
+	s.now = func() int64 { return tNow + 2 + settlementFailoverSec }
+	settlementTick(a, pub, signer, vs, k1, s)
+	settlementTick(a, pub, signer, vs, k1, s)
+	key := ev1.ID + "|refund"
+	if signer.calls != 0 || len(ex.calls) != 0 {
+		t.Fatalf("a foreign spend needs no round and no swap: signer %d, exec %v", signer.calls, ex.calls)
+	}
+	snap := s.x.snapshot()
+	if snap["unresolved"] != int64(1) || snap["completedElsewhere"] != int64(0) {
+		t.Fatalf("status = %v, want one unresolved and none completed", snap)
+	}
+	if l := snap["unresolvedMoves"].([]string); len(l) != 1 || l[0] != key {
+		t.Fatalf("unresolved list = %v, want [%s]", l, key)
+	}
+}
+
+// TestAnUnresolvedSwapIsNotRetried: the mint answered, so the move stops.
+func TestAnUnresolvedSwapIsNotRetried(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	k0, _, vs := twoValidators(t)
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
+	ex := &recordingExecutor{err: fmt.Errorf("%w: test", errUnresolved)}
+	s := passFor(ex, nil)
+	settlementTick(a, pub, signer, vs, k0, s)
+	s.now = func() int64 { return tNow + 2 + signerRetryInSec(5) }
+	settlementTick(a, pub, signer, vs, k0, s)
+	snap := s.x.snapshot()
+	if len(ex.calls) != 1 || snap["unresolved"] != int64(1) || snap["failed"] != int64(0) || snap["signed"] != int64(1) {
+		t.Fatalf("calls %v, status %v", ex.calls, snap)
+	}
+}
+
+// TestAMoveLeavingTheWindowUnfinishedIsCounted: the 7-day drop is no longer
+// silent.
+func TestAMoveLeavingTheWindowUnfinishedIsCounted(t *testing.T) {
+	a, _, id, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	k0, _, vs := twoValidators(t)
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
+	ex := &recordingExecutor{err: errors.New("mint down")}
+	s := passFor(ex, nil)
+	settlementTick(a, pub, signer, vs, k0, s)
+	if s.x.snapshot()["failed"] != int64(1) {
+		t.Fatal("the failed attempt must be counted")
+	}
+	// The lot closed more than the window ago: the move drops out of /due.
+	_, _, _, raw := a.committedSnapshot()
+	st := newState()
+	if err := json.Unmarshal(raw, st); err != nil {
+		t.Fatal(err)
+	}
+	later := tNow + 2 + settleWindowSec + 100
+	st.Auctions[id].Status, st.Auctions[id].ClosedAt = "closed", tNow+2
+	b, _ := json.Marshal(st)
+	a.mu.Lock()
+	a.committed = b
+	a.mu.Unlock()
+	s.now = func() int64 { return later }
+	settlementTick(a, pub, signer, vs, k0, s)
+	if got := s.x.snapshot()["expired"]; got != int64(1) {
+		t.Fatalf("expired = %v, want 1", got)
+	}
+	if s.firstDue[ev1.ID+"|refund"] != 0 {
+		t.Fatal("an expired move must still be forgotten")
 	}
 }

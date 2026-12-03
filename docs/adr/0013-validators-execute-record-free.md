@@ -30,9 +30,12 @@ Keep ADR 0012's chain exactly as it is, and run the executor inside the validato
    pubkey. Rank 0 acts at once; rank *k* acts once the move has been due for
    *k* × `settlementFailoverSec` (5 s). This applies to **signing and executing**, so a
    dead first-ranked validator costs 5 s, not every settlement.
-2. **A backup checks the mint first.** Before running a FROST round, rank *k* > 0 asks
-   the mint (NUT-07) whether the escrow is already spent. If it is, the move is done.
-   A healthy rank 0 costs the others one `checkstate`, not a round each.
+2. **A backup checks the mint first, and SPENT is not paid.** Before running a FROST
+   round, rank *k* > 0 asks the mint (NUT-07) whether the escrow is already spent. If it
+   is, it restores the committed outputs (NUT-09) and checks every DLEQ. Only then is
+   the move done. Spent but not into the committed outputs is **unresolved**: never
+   counted as paid, never retried, logged and shown on `/status`. A healthy rank 0
+   costs the others one check, not a round each.
 3. **The validator is an executor, not an author.** It swaps the escrow with the
    committed template's outputs and the witness `[bidder pre-signature, committee
    signature]`, the unchanged 2-of-2 `SIG_ALL` spend. If the mint says spent, it
@@ -58,6 +61,12 @@ Keep ADR 0012's chain exactly as it is, and run the executor inside the validato
 - **Bounded work.** Mint calls run off the signing loop, at most
   `settlementExecWorkers` (4) at a time, each under a 30 s deadline. A slow or hostile
   mint delays its own moves; it cannot stall signing or block production.
+- **Operator surface.** `/status` carries a `settlement` section: `signed`,
+  `executed`, `completedElsewhere`, `failed`, `unresolved` (with the latest moves),
+  `pastLocktime` and `expired`, counted since the process started.
+- **No silent 7-day drop.** A move still unfinished when its lot leaves the
+  `settleWindowSec` window is counted as `expired` and logged; it is now the bidder's
+  own refund.
 - **The signature is kept.** A failed swap is retried at the mint with the same
   signature on backoff, not with a new FROST round.
 
@@ -71,6 +80,8 @@ Keep ADR 0012's chain exactly as it is, and run the executor inside the validato
   the only spend available is the bidder's pre-signed template, and the mint enforces
   it. The worst a broken or hostile validator can do as executor is not deliver.
 - The facilitator becomes optional; it can stay as an extra executor or a watchdog.
+- Still to prove live: two validators, rank 0 stopped mid-round, rank 1 signs and
+  carries out the move. The unit tests cover the failover clock, not a real outage.
 - Threshold limit, unchanged: FROST is 3-of-4, so two dead validators means no
   signature at all. The failover budget is one dead validator.
 - Out of scope, for a separate ADR: independent watchdogs that check every 1451

@@ -221,6 +221,10 @@ settlement record.
   bidder's committed template — but it **can withhold**, and the chain cannot distinguish
   "the swap happened" from "the swap never happened". Any claim that the chain verifies
   settlement is false.
+- **The validator executor (ADR 0013) does check the mint**, off chain: a backup counts
+  a spent escrow as done only when the committed outputs restore (NUT-09) with valid
+  DLEQ proofs; anything else is reported as unresolved on `/status`. This is an
+  executor check, not a chain fact.
 - **Completion is tracked at the executor.** The chain keeps only the coordinator's
   in-memory `signed` set for idempotency; a restart may re-sign a still-due move until
   `settleWindowSec` (7 days), which is harmless — the signature is idempotent and readers

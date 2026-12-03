@@ -355,6 +355,12 @@ func cmdNode(args []string) {
 		}
 	}
 
+	// The settlement executor exists before the mesh listener so /status can
+	// show its counters (ADR 0013).
+	var settleExec *execState
+	if verdictPub != nil && coordinator != nil {
+		settleExec = newExecState(newMintExecutor(), openSettlementJournal(filepath.Join(home, "data", "settlement-journal.jsonl")))
+	}
 	mux := http.NewServeMux()
 	cache := &committedCache{}
 	mux.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
@@ -417,6 +423,9 @@ func cmdNode(args []string) {
 		if verdictPub != nil {
 			out["publish"] = verdictPub.RelayHealth()
 		}
+		if settleExec != nil {
+			out["settlement"] = settleExec.snapshot()
+		}
 		if meta := bs.LoadBlockMeta(h); meta != nil {
 			out["time"] = meta.Header.Time.Unix()
 			out["appHash"] = hex.EncodeToString(meta.Header.AppHash)
@@ -448,9 +457,8 @@ func cmdNode(args []string) {
 	// if it is down. Nothing is written to the chain; completion goes to a local
 	// journal (ADR 0012). The publisher is nil when no relay is configured, and
 	// then the pass is skipped entirely.
-	if verdictPub != nil && coordinator != nil {
-		exec := newExecState(newMintExecutor(), openSettlementJournal(filepath.Join(home, "data", "settlement-journal.jsonl")))
-		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, coordinator.params.Validators, verdictPubkey, exec)
+	if settleExec != nil {
+		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, coordinator.params.Validators, verdictPubkey, settleExec)
 	}
 
 	// Relay ingest: subscribe to the configured relay(s) and submit every
@@ -785,6 +793,7 @@ type signerState struct {
 	next     map[string]int64
 	sigs     map[string]string
 	firstDue map[string]int64
+	auction  map[string]string // key -> lot, to tell a window expiry from a prune
 
 	// x is nil when this node only signs (tests, or a node with no mint
 	// executor). Then only the first-ranked validator signs, as before.
@@ -794,7 +803,7 @@ type signerState struct {
 
 func newSignerState() *signerState {
 	return &signerState{signed: map[string]bool{}, fails: map[string]int{}, next: map[string]int64{},
-		sigs: map[string]string{}, firstDue: map[string]int64{}, now: func() int64 { return time.Now().Unix() }}
+		sigs: map[string]string{}, firstDue: map[string]int64{}, auction: map[string]string{}, now: func() int64 { return time.Now().Unix() }}
 }
 
 // forget drops every per-move entry once a move is no longer due, so a
@@ -805,6 +814,7 @@ func (state *signerState) forget(key string) {
 	delete(state.next, key)
 	delete(state.sigs, key)
 	delete(state.firstDue, key)
+	delete(state.auction, key)
 	if state.x != nil {
 		state.x.forget(key)
 	}
@@ -877,6 +887,7 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		due[key] = true
 		if state.firstDue[key] == 0 {
 			state.firstDue[key] = now
+			state.auction[key] = move.Bid.Auction
 		}
 		x := state.x
 		if x == nil {
@@ -898,22 +909,29 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		// there on the escrow belongs to the bidder's own refund.
 		if !executionDeadlineOK(move.Bid, now) {
 			log.Printf("settlement: %s: too close to locktime %d, left to the bidder's own refund", key, move.Bid.Locktime)
+			x.count("pastLocktime")
 			x.markDone(key, move.Bid.ID, move.Outcome, "past-locktime")
 			continue
 		}
 		// A backup rank first asks the mint whether the move already happened,
-		// so a healthy first rank costs the others one checkstate, not a FROST
-		// round each.
+		// so a healthy first rank costs the others one check, not a FROST round
+		// each. SPENT alone is not "done": the committed outputs must restore
+		// with a valid DLEQ, or the move is unresolved and reported.
 		if rank > 0 && state.sigs[key] == "" && !x.isCleared(key) {
 			if x.ready(key, now) {
 				bid, outcome := move.Bid, move.Outcome
 				x.run(key, now, func(ctx context.Context) error {
-					spent, err := x.exec.Spent(ctx, st, bid)
+					status, err := x.exec.Check(ctx, st, bid, outcome)
 					if err != nil {
 						return err
 					}
-					if spent {
-						x.markDone(key, bid.ID, outcome, "spent-elsewhere")
+					switch status {
+					case escrowCompleted:
+						x.count("completedElsewhere")
+						x.markDone(key, bid.ID, outcome, "completed-elsewhere")
+						return nil
+					case escrowElsewhere:
+						x.markUnresolved(key, bid.ID, outcome, errors.New("escrow spent but the committed outputs do not restore"))
 						return nil
 					}
 					x.mu.Lock()
@@ -943,18 +961,32 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		bid, outcome := move.Bid, move.Outcome
 		x.run(key, now, func(ctx context.Context) error {
 			if err := x.exec.Execute(ctx, st, bid, outcome, sig); err != nil {
+				if errors.Is(err, errUnresolved) {
+					x.markUnresolved(key, bid.ID, outcome, err)
+					return nil
+				}
 				return err
 			}
+			x.count("executed")
 			log.Printf("settlement: %s %s carried out at the mint (%d sats to %s)", bid.ID, outcome, bid.Amount, move.To)
 			x.markDone(key, bid.ID, outcome, "executed")
 			return nil
 		})
 	}
 	// A move that is no longer due (past the window, or pruned) is dropped.
+	// One that leaves the 7-day window without finishing is counted and
+	// logged, not dropped silently: it is now the bidder's own refund.
 	for key := range state.firstDue {
-		if !due[key] {
-			state.forget(key)
+		if due[key] {
+			continue
 		}
+		if x := state.x; x != nil && !x.isDone(key) {
+			if au := st.Auctions[state.auction[key]]; au != nil && au.Status == "closed" && now-au.ClosedAt > settleWindowSec {
+				x.count("expired")
+				log.Printf("settlement: EXPIRED %s: not carried out within %d days of close; left to the bidder's own refund", key, settleWindowSec/86400)
+			}
+		}
+		state.forget(key)
 	}
 }
 
@@ -999,6 +1031,9 @@ func settlementSign(st *State, move dueMove, height int64, appHash []byte, pub *
 	delete(state.fails, key)
 	delete(state.next, key)
 	state.sigs[key] = res.Signature
+	if state.x != nil {
+		state.x.count("signed")
+	}
 	return res.Signature, true
 }
 
