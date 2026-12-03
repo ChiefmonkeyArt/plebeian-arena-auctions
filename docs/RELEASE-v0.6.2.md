@@ -13,6 +13,9 @@ From review of v0.6.1 on PR #2.
   the block time and the mint's clock from its `Date` header.
 - **The journal is `fsync`ed.** The SPENT-then-restore fallback stays the real safety
   net.
+- **A restart costs one mint check per due move, not a FROST round each:** rank 0
+  checks the mint first for moves it inherited at start-up.
+- **The journal is compacted on start,** atomically, to the 7-day window.
 - **`/status` adds** `rank`, `oldestDueAgeSec`, `lastError`, `lastErrorAt` and
   `lastExecutedAt` to the `settlement` section.
 

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -296,6 +297,7 @@ func passFor(ex settlementExecutor, j *settlementJournal) *signerState {
 	s.x = newExecState(ex, j)
 	s.x.dispatch = func(f func()) { f() }
 	s.now = func() int64 { return tNow + 2 }
+	s.passed = true // a running node; restart tests clear it
 	return s
 }
 
@@ -716,5 +718,56 @@ func TestStatusShowsRankAgeAndLastError(t *testing.T) {
 	snap = s.x.snapshot()
 	if snap["executed"] != int64(1) || snap["lastExecutedAt"] == int64(0) || snap["oldestDueAgeSec"] != int64(0) {
 		t.Fatalf("after success: %v", snap)
+	}
+}
+
+// TestARestartedFirstRankChecksTheMintBeforeSigning: moves already due when
+// the node starts may have been carried out while it was down, so rank 0
+// asks the mint first instead of running a FROST round for each.
+func TestARestartedFirstRankChecksTheMintBeforeSigning(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	k0, _, vs := twoValidators(t)
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
+
+	done := &recordingExecutor{spent: true}
+	s := passFor(done, nil)
+	s.passed = false // just started
+	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, vs, k0, s)
+	if done.checks != 1 || signer.calls != 0 || len(done.calls) != 0 || !s.x.isDone(ev1.ID+"|refund") {
+		t.Fatalf("an inherited, completed move needs one check and no round: checks %d, signer %d", done.checks, signer.calls)
+	}
+
+	// Still unspent: one check, then rank 0 signs and executes as usual.
+	open := &recordingExecutor{}
+	s = passFor(open, nil)
+	s.passed = false
+	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, vs, k0, s)
+	if open.checks != 1 || signer.calls != 1 || len(open.calls) != 1 {
+		t.Fatalf("an inherited, unspent move must still be carried out: checks %d, signer %d, exec %v", open.checks, signer.calls, open.calls)
+	}
+}
+
+// TestTheJournalIsCompactedOnLoad: entries older than the window are dropped
+// from the file, not only from memory.
+func TestTheJournalIsCompactedOnLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settlement-journal.jsonl")
+	old, _ := json.Marshal(journalEntry{Time: time.Now().Unix() - settleWindowSec - 10, Bid: "old", Outcome: "refund", How: "executed"})
+	recent, _ := json.Marshal(journalEntry{Time: time.Now().Unix(), Bid: "new", Outcome: "refund", How: "executed"})
+	if err := os.WriteFile(path, []byte(string(old)+"\n"+string(recent)+"\nnot json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := openSettlementJournal(path).load()
+	if len(got) != 1 || got["new|refund"] != "executed" {
+		t.Fatalf("load = %v", got)
+	}
+	b, _ := os.ReadFile(path)
+	if strings.Contains(string(b), "old") || strings.Contains(string(b), "not json") || !strings.Contains(string(b), "new") {
+		t.Fatalf("journal not compacted: %q", b)
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatal("the temporary file must not be left behind")
 	}
 }

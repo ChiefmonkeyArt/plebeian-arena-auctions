@@ -109,6 +109,12 @@ From review of the merged v0.6.1 on PR #2.
   best effort. If one is lost in a crash, the restarted validator retries, the mint
   answers SPENT, the committed outputs restore and the move is recorded. That
   fallback is the intended recovery and must stay.
+- **A restart costs checks, not FROST rounds.** Moves already due on a node's first
+  pass may have been carried out while it was down, so even rank 0 asks the mint
+  before signing them.
+- **The journal is compacted on start.** Entries older than the settlement window
+  are dropped from the file with an atomic rewrite, so it does not grow for the life
+  of the node.
 - **More on `/status`:** `rank`, `oldestDueAgeSec`, `lastError`, `lastErrorAt` and
   `lastExecutedAt`.
 - **Validators reveal their IP to the mint.** Every validator now runs the pass,

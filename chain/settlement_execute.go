@@ -703,13 +703,53 @@ func (j *settlementJournal) load() map[string]string {
 	}
 	defer f.Close()
 	cutoff := time.Now().Unix() - settleWindowSec
+	var keep [][]byte
+	dropped := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		var e journalEntry
 		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Time < cutoff {
+			dropped++
 			continue
 		}
 		out[e.Bid+"|"+e.Outcome] = e.How
+		keep = append(keep, append([]byte{}, sc.Bytes()...))
+	}
+	f.Close()
+	if dropped > 0 {
+		j.compact(keep)
 	}
 	return out
+}
+
+// compact rewrites the journal with only the entries still inside the
+// settlement window, so it does not grow for the life of the node. The new
+// file replaces the old one atomically; on any error the old one stays.
+func (j *settlementJournal) compact(lines [][]byte) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	tmp := j.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("settlement journal: compact: %v", err)
+		return
+	}
+	for _, l := range lines {
+		if _, err = f.Write(append(l, '\n')); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, j.path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		log.Printf("settlement journal: compact: %v", err)
+	}
 }
