@@ -390,6 +390,20 @@ func TestV4VRefundTemplateWithSplitRowRefused(t *testing.T) {
 	}
 }
 
+// A refund paying the BIDDER's own key stays a refund even when that key is one
+// of the lot's committed v4v rows: the money returns to the bidder either way,
+// and the app's `verifyArenaBidFunding` exempts exactly this key, so a
+// producer-valid bid must not be refused here.
+func TestV4VRefundToBidderWhoIsASplitRecipientAccepted(t *testing.T) {
+	bob := newBidder(t)
+	rows := []SplitRow{splitRow("v4v", bob.wallet, 2000), splitRow("v4v", realPub(t, 22), 2000)}
+	a, m, id, _ := v4vCreateApp(t, rows)
+	ev, _ := v4vBid(t, a, m, bob, id, 200, "a0", nil, nil)
+	if err := a.st.applyBid(ev, tNow, 11, true, true); err != nil {
+		t.Fatalf("a refund that pays the bidder's own key must be accepted, got %v", err)
+	}
+}
+
 // --- rounding ---------------------------------------------------------------
 
 func TestV4VRoundingRemainderToSeller(t *testing.T) {

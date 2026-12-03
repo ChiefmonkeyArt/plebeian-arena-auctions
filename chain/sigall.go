@@ -556,7 +556,14 @@ func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params, p
 				if err != nil {
 					return fmt.Errorf("sigall %s output %d: %w", e.name, index, err)
 				}
-				if e.name == "refund" && isSplitRecipient(au, recipient) {
+				// A refund pays the bidder and nobody else, so an output naming a
+				// committed v4v split row is refused -- EXCEPT when the bidder's
+				// own key IS that row's recipient (a seller may name a patron who
+				// also bids). Paying the bidder back their own escrow is still a
+				// refund, never a split payout, and the app's own
+				// `verifyArenaBidFunding` exempts exactly this key, so the two
+				// sides must agree or a legitimate bid is refused by name.
+				if e.name == "refund" && isSplitRecipient(au, recipient) && !sameKey(recipient, content.Wallet) {
 					return fmt.Errorf("sigall refund output %d pays a committed v4v split recipient", index)
 				}
 				if err := strictTemplateOutput(out.Secret, e.dest); err != nil {
