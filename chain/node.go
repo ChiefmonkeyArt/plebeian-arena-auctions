@@ -355,6 +355,12 @@ func cmdNode(args []string) {
 		}
 	}
 
+	// The settlement executor exists before the mesh listener so /status can
+	// show its counters (ADR 0013).
+	var settleExec *execState
+	if verdictPub != nil && coordinator != nil {
+		settleExec = newExecState(newMintExecutor(), openSettlementJournal(filepath.Join(home, "data", "settlement-journal.jsonl")))
+	}
 	mux := http.NewServeMux()
 	cache := &committedCache{}
 	mux.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
@@ -417,6 +423,9 @@ func cmdNode(args []string) {
 		if verdictPub != nil {
 			out["publish"] = verdictPub.RelayHealth()
 		}
+		if settleExec != nil {
+			out["settlement"] = settleExec.snapshot()
+		}
 		if meta := bs.LoadBlockMeta(h); meta != nil {
 			out["time"] = meta.Header.Time.Unix()
 			out["appHash"] = hex.EncodeToString(meta.Header.AppHash)
@@ -442,12 +451,14 @@ func cmdNode(args []string) {
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() { log.Println(srv.ListenAndServe()) }()
 
-	// The elected validator signs due outcomes autonomously.  It runs beside
-	// runCloser on the same stop channel; the publisher is nil when no relay is
-	// configured, and then there is nowhere to publish a 1451, so the pass is
-	// skipped entirely.  No mint call is made here.
-	if verdictPub != nil && coordinator != nil {
-		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, coordinator.params.Validators, verdictPubkey)
+	// Every validator runs the settlement pass beside runCloser on the same
+	// stop channel (ADR 0013): by rank it signs each due outcome, publishes the
+	// kind-1451 fact and carries the move out at the mint; the others take over
+	// if it is down. Nothing is written to the chain; completion goes to a local
+	// journal (ADR 0012). The publisher is nil when no relay is configured, and
+	// then the pass is skipped entirely.
+	if settleExec != nil {
+		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, coordinator.params.Validators, verdictPubkey, settleExec)
 	}
 
 	// Relay ingest: subscribe to the configured relay(s) and submit every
@@ -765,33 +776,48 @@ type committeeSigner interface {
 	Release(req SignReq) (int, releaseResult)
 }
 
-// settlementElected reports whether this validator is the elected coordinator:
-// the smallest Params.Validators pubkey, compared as lowercase x-only hex.
+// settlementElected reports whether this validator is the first-ranked one
+// (settlementRank 0): the smallest Params.Validators pubkey.
 func settlementElected(validators []ValidatorKey, myPubkey string) bool {
-	if len(validators) == 0 {
-		return false
-	}
-	smallest := strings.ToLower(validators[0].Pubkey)
-	for _, v := range validators[1:] {
-		if p := strings.ToLower(v.Pubkey); p < smallest {
-			smallest = p
-		}
-	}
-	return strings.ToLower(myPubkey) == smallest
+	return len(validators) > 0 && settlementRank(validators, myPubkey) == 0
 }
 
-// signerState is the signing pass's memory: the (bid, outcome) pairs already signed, and a
-// per-move backoff for those the round keeps refusing.  The backoff is what keeps a
-// permanently unsettleable legacy escrow (a template whose amounts are not pinned
-// denominations) from logging once per second for the life of the process.
+// signerState is the settlement pass's memory: the (bid, outcome) pairs whose
+// kind-1451 is published, a per-move backoff for those the round keeps
+// refusing, the verified committee signatures held for execution, and when this
+// node first saw each move due (the failover clock). The backoff is what keeps
+// a permanently unsettleable legacy escrow from logging once per second.
 type signerState struct {
-	signed map[string]bool
-	fails  map[string]int
-	next   map[string]int64
+	signed   map[string]bool
+	fails    map[string]int
+	next     map[string]int64
+	sigs     map[string]string
+	firstDue map[string]int64
+	auction  map[string]string // key -> lot, to tell a window expiry from a prune
+
+	// x is nil when this node only signs (tests, or a node with no mint
+	// executor). Then only the first-ranked validator signs, as before.
+	x   *execState
+	now func() int64
 }
 
 func newSignerState() *signerState {
-	return &signerState{signed: map[string]bool{}, fails: map[string]int{}, next: map[string]int64{}}
+	return &signerState{signed: map[string]bool{}, fails: map[string]int{}, next: map[string]int64{},
+		sigs: map[string]string{}, firstDue: map[string]int64{}, auction: map[string]string{}, now: func() int64 { return time.Now().Unix() }}
+}
+
+// forget drops every per-move entry once a move is no longer due, so a
+// validator running for months does not accumulate one entry per settlement.
+func (state *signerState) forget(key string) {
+	delete(state.signed, key)
+	delete(state.fails, key)
+	delete(state.next, key)
+	delete(state.sigs, key)
+	delete(state.firstDue, key)
+	delete(state.auction, key)
+	if state.x != nil {
+		state.x.forget(key)
+	}
 }
 
 // signerRetryInSec grows 5s -> 5min with each consecutive refusal of a move, so a
@@ -807,13 +833,14 @@ func signerRetryInSec(fails int) int64 {
 	return sec
 }
 
-// runSettlementSigner is the 1 s signing pass beside runCloser.  It reads the
-// committed snapshot, takes the due outcomes, and -- only when this node is the
-// elected coordinator -- collects one FROST signature and publishes kind 1451.
-// The in-memory signed set makes a repeated tick idempotent; a restart publishes
-// a fresh valid aggregate (fresh nonces), which readers dedupe by digest.
-func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer committeeSigner, validators []ValidatorKey, myPubkey string) {
+// runSettlementSigner is the 1 s settlement pass beside runCloser. It reads the
+// committed snapshot and takes the due outcomes. With an executor (ADR 0013)
+// every validator runs it: by rank it signs, publishes kind 1451 and carries
+// the move out at the mint; nothing is written to the chain. Without one, only
+// the first-ranked validator signs and publishes.
+func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer committeeSigner, validators []ValidatorKey, myPubkey string, x *execState) {
 	state := newSignerState()
+	state.x = x
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -822,14 +849,26 @@ func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer 
 			return
 		case <-t.C:
 		}
-		settlementTick(app, pub, signer, validators, myPubkey, state)
+		func() {
+			// A panic in one pass must not take the validator down.
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("settlement pass: recovered from panic: %v", r)
+				}
+			}()
+			settlementTick(app, pub, signer, validators, myPubkey, state)
+		}()
 	}
 }
 
-// settlementTick performs one signing pass.  It makes NO mint call: the chain
-// only signs and publishes the committee signature.
+// settlementTick performs one settlement pass. It makes no mint call itself:
+// mint work runs on the executor's workers (settlement_execute.go).
 func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators []ValidatorKey, myPubkey string, state *signerState) {
-	if pub == nil || !settlementElected(validators, myPubkey) {
+	if pub == nil {
+		return
+	}
+	rank := settlementRank(validators, myPubkey)
+	if rank < 0 || (state.x == nil && rank != 0) {
 		return
 	}
 	height, blockTime, appHash, raw := app.committedSnapshot()
@@ -841,65 +880,190 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		return
 	}
 	st.Height, st.Time = height, blockTime
-	now := time.Now().Unix()
+	now := state.now()
+	due := map[string]bool{}
 	for _, move := range st.dueMoves(now) {
 		key := move.Bid.ID + "|" + move.Outcome
-		if state.signed[key] {
+		due[key] = true
+		if state.firstDue[key] == 0 {
+			state.firstDue[key] = now
+			state.auction[key] = move.Bid.Auction
+		}
+		x := state.x
+		if x == nil {
+			// Sign-only node: publish the 1451 once and stop.
+			if !state.signed[key] && state.next[key] <= now {
+				settlementSign(st, move, height, appHash, pub, signer, state, key, now)
+			}
 			continue
 		}
-		if until := state.next[key]; until > now {
+		if x.isDone(key) {
 			continue
 		}
-		code, res := signer.Release(SignReq{Bid: move.Bid.ID, Outcome: move.Outcome, Height: height})
-		if code != 200 || res.Signature == "" {
-			state.fails[key]++
-			state.next[key] = now + signerRetryInSec(state.fails[key])
-			log.Printf("settlement signer: %s %s: %d %s", move.Bid.ID, move.Outcome, code, res.Error)
+		// Failover by rank: rank 0 acts at once, rank k once the move has
+		// been due for k*settlementFailoverSec.
+		if now-state.firstDue[key] < int64(rank)*settlementFailoverSec {
 			continue
 		}
-		_, outs, err := st.settlementOutputs(move.Bid, move.Outcome)
-		if err != nil {
-			state.fails[key]++
-			state.next[key] = now + signerRetryInSec(state.fails[key])
-			log.Printf("settlement signer: %s %s: %v", move.Bid.ID, move.Outcome, err)
+		// Never start a swap that cannot finish before the locktime: from
+		// there on the escrow belongs to the bidder's own refund.
+		if !executionDeadlineOK(move.Bid, now) {
+			log.Printf("settlement: %s: too close to locktime %d, left to the bidder's own refund", key, move.Bid.Locktime)
+			x.count("pastLocktime")
+			x.markDone(key, move.Bid.ID, move.Outcome, "past-locktime")
 			continue
 		}
-		inputs := make([]CommitteeSignatureInput, len(move.Bid.Proofs))
-		for i, proof := range move.Bid.Proofs {
-			inputs[i] = CommitteeSignatureInput{Secret: proof.Secret, C: proof.C}
-		}
-		outputs := make([]CommitteeSignatureOutput, len(outs))
-		for i, out := range outs {
-			outputs[i] = CommitteeSignatureOutput{Amount: out.Amount, B: out.B}
-		}
-		content := CommitteeSignatureContent{
-			Schema: CommitteeSignatureSchema, Bid: move.Bid.ID, Auction: move.Bid.Auction,
-			Outcome: move.Outcome, Height: height, AppHash: hex.EncodeToString(appHash),
-			Digest: committeeSignatureDigest(inputs, outputs), Signature: res.Signature,
-			Inputs: inputs, Outputs: outputs,
-		}
-		// The round's message is the one at least three validators computed; it
-		// must be THIS node's committed digest, or the published fact would carry
-		// a digest its own signature does not cover. Refuse rather than publish an
-		// inconsistent fact (a peer with different committed state is a bug, not a
-		// reason to sign someone else's message).
-		h := sha256Sum(sigAllMessage(move.Bid.Proofs, outs))
-		if !schnorrVerifyHash(h[:], st.Params.GroupKey, res.Signature) {
-			state.fails[key]++
-			state.next[key] = now + signerRetryInSec(state.fails[key])
-			log.Printf("settlement signer: %s %s: aggregate does not cover the committed digest", move.Bid.ID, move.Outcome)
+		// A backup rank first asks the mint whether the move already happened,
+		// so a healthy first rank costs the others one check, not a FROST round
+		// each. SPENT alone is not "done": the committed outputs must restore
+		// with a valid DLEQ, or the move is unresolved and reported.
+		if rank > 0 && state.sigs[key] == "" && !x.isCleared(key) {
+			if x.ready(key, now) {
+				bid, outcome := move.Bid, move.Outcome
+				x.run(key, now, func(ctx context.Context) error {
+					status, err := x.exec.Check(ctx, st, bid, outcome)
+					if err != nil {
+						return err
+					}
+					switch status {
+					case escrowCompleted:
+						x.count("completedElsewhere")
+						x.markDone(key, bid.ID, outcome, "completed-elsewhere")
+						return nil
+					case escrowElsewhere:
+						x.markUnresolved(key, bid.ID, outcome, errors.New("escrow spent but the committed outputs do not restore"))
+						return nil
+					}
+					x.mu.Lock()
+					x.cleared[key] = true
+					x.mu.Unlock()
+					return nil
+				})
+			}
 			continue
 		}
-		if err := pub.PublishCommitteeSignature(context.Background(), content); err != nil {
-			state.fails[key]++
-			state.next[key] = now + signerRetryInSec(state.fails[key])
-			log.Printf("settlement signer: publish %s %s: %v", move.Bid.ID, move.Outcome, err)
+		sig := state.sigs[key]
+		if sig == "" {
+			if state.next[key] > now {
+				continue
+			}
+			var ok bool
+			if sig, ok = settlementSign(st, move, height, appHash, pub, signer, state, key, now); !ok {
+				continue
+			}
+		} else if !state.signed[key] {
+			// The signature is held; retry only the relay publish.
+			publishCommitteeSignature(st, move, height, appHash, pub, state, key, sig)
+		}
+		if !x.ready(key, now) {
 			continue
 		}
-		state.signed[key] = true
-		delete(state.fails, key)
-		delete(state.next, key)
+		bid, outcome := move.Bid, move.Outcome
+		x.run(key, now, func(ctx context.Context) error {
+			if err := x.exec.Execute(ctx, st, bid, outcome, sig); err != nil {
+				if errors.Is(err, errUnresolved) {
+					x.markUnresolved(key, bid.ID, outcome, err)
+					return nil
+				}
+				return err
+			}
+			x.count("executed")
+			log.Printf("settlement: %s %s carried out at the mint (%d sats to %s)", bid.ID, outcome, bid.Amount, move.To)
+			x.markDone(key, bid.ID, outcome, "executed")
+			return nil
+		})
 	}
+	// A move that is no longer due (past the window, or pruned) is dropped.
+	// One that leaves the 7-day window without finishing is counted and
+	// logged, not dropped silently: it is now the bidder's own refund.
+	for key := range state.firstDue {
+		if due[key] {
+			continue
+		}
+		if x := state.x; x != nil && !x.isDone(key) {
+			if au := st.Auctions[state.auction[key]]; au != nil && au.Status == "closed" && now-au.ClosedAt > settleWindowSec {
+				x.count("expired")
+				log.Printf("settlement: EXPIRED %s: not carried out within %d days of close; left to the bidder's own refund", key, settleWindowSec/86400)
+			}
+		}
+		state.forget(key)
+	}
+}
+
+// settlementSign runs one FROST round for a due move, verifies the aggregate
+// covers this node's committed digest, and publishes the kind-1451 fact. It
+// returns the signature once verified; a failed relay publish does not stop the
+// move (the signature is kept and the publish is retried next tick).
+func settlementSign(st *State, move dueMove, height int64, appHash []byte, pub *Publisher, signer committeeSigner, state *signerState, key string, now int64) (string, bool) {
+	backoff := func() {
+		state.fails[key]++
+		state.next[key] = now + signerRetryInSec(state.fails[key])
+	}
+	code, res := signer.Release(SignReq{Bid: move.Bid.ID, Outcome: move.Outcome, Height: height})
+	if code != 200 || res.Signature == "" {
+		backoff()
+		log.Printf("settlement signer: %s %s: %d %s", move.Bid.ID, move.Outcome, code, res.Error)
+		return "", false
+	}
+	_, outs, err := st.settlementOutputs(move.Bid, move.Outcome)
+	if err != nil {
+		backoff()
+		log.Printf("settlement signer: %s %s: %v", move.Bid.ID, move.Outcome, err)
+		return "", false
+	}
+	// The round's message is the one at least three validators computed; it
+	// must be THIS node's committed digest, or the published fact would carry
+	// a digest its own signature does not cover. Refuse rather than publish an
+	// inconsistent fact (a peer with different committed state is a bug, not a
+	// reason to sign someone else's message).
+	h := sha256Sum(sigAllMessage(move.Bid.Proofs, outs))
+	if !schnorrVerifyHash(h[:], st.Params.GroupKey, res.Signature) {
+		backoff()
+		log.Printf("settlement signer: %s %s: aggregate does not cover the committed digest", move.Bid.ID, move.Outcome)
+		return "", false
+	}
+	if !publishCommitteeSignature(st, move, height, appHash, pub, state, key, res.Signature) && state.x == nil {
+		// A sign-only node has nothing else to do with the signature: retry
+		// the whole round later, as before.
+		backoff()
+		return "", false
+	}
+	delete(state.fails, key)
+	delete(state.next, key)
+	state.sigs[key] = res.Signature
+	if state.x != nil {
+		state.x.count("signed")
+	}
+	return res.Signature, true
+}
+
+// publishCommitteeSignature publishes kind 1451 for a verified signature and
+// records it as published.
+func publishCommitteeSignature(st *State, move dueMove, height int64, appHash []byte, pub *Publisher, state *signerState, key, sig string) bool {
+	_, outs, err := st.settlementOutputs(move.Bid, move.Outcome)
+	if err != nil {
+		return false
+	}
+	inputs := make([]CommitteeSignatureInput, len(move.Bid.Proofs))
+	for i, proof := range move.Bid.Proofs {
+		inputs[i] = CommitteeSignatureInput{Secret: proof.Secret, C: proof.C}
+	}
+	outputs := make([]CommitteeSignatureOutput, len(outs))
+	for i, out := range outs {
+		outputs[i] = CommitteeSignatureOutput{Amount: out.Amount, B: out.B}
+	}
+	content := CommitteeSignatureContent{
+		Schema: CommitteeSignatureSchema, Bid: move.Bid.ID, Auction: move.Bid.Auction,
+		Outcome: move.Outcome, Height: height, AppHash: hex.EncodeToString(appHash),
+		Digest: committeeSignatureDigest(inputs, outputs), Signature: sig,
+		Inputs: inputs, Outputs: outputs,
+	}
+	if err := pub.PublishCommitteeSignature(context.Background(), content); err != nil {
+		log.Printf("settlement signer: publish %s %s: %v", move.Bid.ID, move.Outcome, err)
+		return false
+	}
+	state.signed[key] = true
+	return true
 }
 
 // startVerdictPublish wires the publish path onto a live validator (spec §9).

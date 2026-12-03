@@ -29,9 +29,9 @@ enforces it. Each bid carries a locktime derived from **the end the bid itself e
 plus a settlement safety window. Lots may run forever under anti-snipe, and locks may be
 arbitrarily long. An outbid bidder is refunded by the **instant path** (its own pre-signed
 refund, co-signed by the committee); if that never happens, the **last-resort path** opens
-at locktime and the bidder reclaims alone. The elected coordinator validator signs the
-committed outcome (kind 1451); an executor performs the mint swap and carries the signature
-to the mint. The chain holds **no settlement end-state** and **cannot verify the swap**.
+at locktime and the bidder reclaims alone. A validator signs the committed outcome
+(kind 1451) and, by default, carries the swap to the mint itself (ADR 0013); any other
+executor may do the same. The chain holds **no settlement end-state** and **cannot verify the swap**.
 
 ---
 
@@ -205,12 +205,13 @@ unreachable, the settler is broken, or the lot never resolves.
 **The chain signs; an executor moves the money.** The chain holds no mint client and no
 settlement record.
 
-- When a block makes a committed outcome due, the elected coordinator (the smallest roster
-  pubkey) runs a FROST round over the bidder's committed outcome-template digest and
+- When a block makes a committed outcome due, the first-ranked validator (roster pubkeys
+  sorted; rank *k* takes over after *k* × 5 s, ADR 0013) runs a FROST round over the bidder's committed outcome-template digest and
   publishes the committee signature as **kind 1451**. The signature covers exactly the
   committed escrow inputs and the template's outputs, which are re-derived from committed
   state — never supplied by a caller.
-- An **executor** — the facilitator service, or the recipient's own wallet — posts the swap
+- An **executor** — by default the same validator (ADR 0013), or the recipient's own
+  wallet, or any other party holding the 1451 — posts the swap
   to the mint with that committee signature plus the bidder's pre-signed half, then unblinds
   the answer. The mint accepts only the two spends the bidder pre-signed.
 - The chain does **not** ingest the result (there is no kind-1452 carrier) and publishes
@@ -220,6 +221,10 @@ settlement record.
   bidder's committed template — but it **can withhold**, and the chain cannot distinguish
   "the swap happened" from "the swap never happened". Any claim that the chain verifies
   settlement is false.
+- **The validator executor (ADR 0013) does check the mint**, off chain: a backup counts
+  a spent escrow as done only when the committed outputs restore (NUT-09) with valid
+  DLEQ proofs; anything else is reported as unresolved on `/status`. This is an
+  executor check, not a chain fact.
 - **Completion is tracked at the executor.** The chain keeps only the coordinator's
   in-memory `signed` set for idempotency; a restart may re-sign a still-due move until
   `settleWindowSec` (7 days), which is harmless — the signature is idempotent and readers
