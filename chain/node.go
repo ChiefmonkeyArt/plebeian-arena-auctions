@@ -861,6 +861,16 @@ func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer 
 	}
 }
 
+// mintSkew is the mint's clock minus ours, when the executor has seen it.
+func mintSkew(x *execState) int64 {
+	if c, ok := x.exec.(interface{ ClockSkew() (int64, bool) }); ok {
+		if s, seen := c.ClockSkew(); seen {
+			return s
+		}
+	}
+	return 0
+}
+
 // settlementTick performs one settlement pass. It makes no mint call itself:
 // mint work runs on the executor's workers (settlement_execute.go).
 func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators []ValidatorKey, myPubkey string, state *signerState) {
@@ -906,8 +916,9 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 			continue
 		}
 		// Never start a swap that cannot finish before the locktime: from
-		// there on the escrow belongs to the bidder's own refund.
-		if !executionDeadlineOK(move.Bid, now) {
+		// there on the escrow belongs to the bidder's own refund. The guard
+		// uses the most pessimistic clock it has (settlementDeadlineNow).
+		if !executionDeadlineOK(move.Bid, settlementDeadlineNow(now, blockTime, mintSkew(x))) {
 			log.Printf("settlement: %s: too close to locktime %d, left to the bidder's own refund", key, move.Bid.Locktime)
 			x.count("pastLocktime")
 			x.markDone(key, move.Bid.ID, move.Outcome, "past-locktime")
@@ -967,11 +978,20 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 				}
 				return err
 			}
-			x.count("executed")
+			x.executed(now)
 			log.Printf("settlement: %s %s carried out at the mint (%d sats to %s)", bid.ID, outcome, bid.Amount, move.To)
 			x.markDone(key, bid.ID, outcome, "executed")
 			return nil
 		})
+	}
+	if x := state.x; x != nil {
+		var oldest int64
+		for key := range due {
+			if age := now - state.firstDue[key]; age > oldest && !x.isDone(key) {
+				oldest = age
+			}
+		}
+		x.observe(rank, oldest)
 	}
 	// A move that is no longer due (past the window, or pruned) is dropped.
 	// One that leaves the 7-day window without finishing is counted and
